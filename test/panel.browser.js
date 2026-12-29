@@ -104,7 +104,8 @@ test('Enter that settles a conversion does not send, Shift+Enter breaks the line
 test('new messages do not move someone reading back, nor touch a reply being written', async t => {
     const {a, b} = await pair(t);
     for (let i = 0; i < 9; i++) await b.evaluate(i => window.chat.say(`${i}\n\n\n\n`+ 'x'), i);
-    await a.getByText('8').first().waitFor();
+    // Not by the text: the time of a message can hold the same digit.
+    await a.waitForFunction(() => window.chat.snapshot().messages.length === 9 && window.chat.snapshot().unread === 0);
     const log = a.locator('.tw-chat-log');
     const position = () => log.evaluate(node => node.scrollTop);
     assert.ok(await log.evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight < 24));
