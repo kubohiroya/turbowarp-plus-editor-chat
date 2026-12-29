@@ -1,0 +1,27 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:browser
+
+  lowest-dependencies:
+    # Each ranged @kubohiroya dependency at the lowest version its range admits
+    # (turbowarp-plus-packages docs/dependency-range-policy.ja.md, 3.5).
+    uses: kubohiroya/turbowarp-plus-packages/.github/workflows/lowest-dependencies.yml@main
+    with:
+      node-version: '26'

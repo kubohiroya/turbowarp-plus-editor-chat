@@ -1,0 +1,16 @@
+# The relay for Cloudflare Workers. Build first (`npm run build`), then `npx wrangler deploy`.
+name = "turbowarp-plus-editor-chat"
+main = "dist/relay/worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+# Pages that may connect, separated by commas.
+ALLOWED_ORIGINS = "https://kubohiroya.github.io"
+
+[[durable_objects.bindings]]
+name = "CHAT_ROOMS"
+class_name = "ChatRoomObject"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ChatRoomObject"]

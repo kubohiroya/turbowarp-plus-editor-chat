@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: MPL-2.0
+/** The conversation as the lessons show it: a dark heading, a light blue log and a speech bubble for each message. */
+import type {Chat, ChatSnapshot, Pending} from './chat.js';
+import {invitationLink} from './invitation.js';
+import type {Places} from './places.js';
+import {cleanName, limits, type Member, type Message, type Place} from './protocol.js';
+
+export interface ChatPanelOptions {
+    chat: Chat;
+    locale: string;
+    /** The page an invitation opens, without a fragment. */
+    page: string;
+    /** The room of the invitation this page was opened with. */
+    invited?: string;
+    /** Without it, messages cannot point at the project. */
+    places?: Places;
+}
+
+const words = {
+    title: ['チャット', 'Chat'],
+    intro: ['離れた場所にいる仲間と、話しながら作品を作れます。作品そのものは共有しません。', 'Talk with collaborators elsewhere while you work. The project itself is not shared.'],
+    invited: ['チャットに招待されています。名前を入れて、参加を申し込んでください。', 'You are invited to a chat. Enter a name and ask to join.'],
+    name: ['表示する名前', 'Name to show'],
+    nickname: ['本名でなくてもかまいません。', 'It does not have to be your real name.'],
+    create: ['新しい部屋を作る', 'Create a room'],
+    join: ['参加を申し込む', 'Ask to join'],
+    retention: ['会話は中継サーバーに保存され、全員が退出したとき、または7日間使わなかったときに消えます。', 'The relay server keeps the conversation until everyone leaves, or for 7 days without use.'],
+    connecting: ['接続しています…', 'Connecting…'],
+    waiting: ['参加を申し込みました。部屋にいる人の承認を待っています。', 'You asked to join. Waiting for someone in the room to let you in.'],
+    cancel: ['やめる', 'Cancel'],
+    reconnecting: ['接続が切れました。つなぎ直しています。書いた文は、つながると送られます。', 'The connection was lost. Reconnecting; what you write is sent afterwards.'],
+    invite: ['招待リンクをコピー', 'Copy invitation link'],
+    copied: ['コピーしました', 'Copied'],
+    copyLink: ['次のリンクをコピーして送ってください。', 'Copy and send this link.'],
+    leave: ['退出', 'Leave'],
+    leaveAsk: ['退出しますか？ 戻るには、もう一度承認が必要です。', 'Leave? Someone must let you in again to return.'],
+    leaveLast: ['退出しますか？ 最後の1人なので、会話はすべて消えます。', 'Leave? You are the last one, so the whole conversation is erased.'],
+    stay: ['続ける', 'Stay'],
+    you: ['自分', 'you'],
+    offline: ['不在', 'away'],
+    admit: ['入れる', 'Let in'],
+    deny: ['断る', 'Decline'],
+    log: ['会話の記録。スクロールして読み返せます。', 'Conversation. Scroll to read earlier messages.'],
+    empty: ['招待リンクを送って、仲間を呼びましょう。', 'Send the invitation link to bring in your collaborators.'],
+    latest: ['会話の末尾へ ↓', 'Latest messages ↓'],
+    write: ['メッセージ', 'Message'],
+    send: ['送信', 'Send'],
+    place: ['今の場所を付ける', 'Add current place'],
+    removePlace: ['場所を外す', 'Remove the place'],
+    noPlace: ['スプライトを選んでから押してください。', 'Select a sprite first.'],
+    sending: ['送信中', 'Sending'],
+    rejected: ['送れませんでした', 'Not sent'],
+    again: ['もう一度送る', 'Send again'],
+    tooLong: ['長すぎます。2000文字以内にしてください。', 'Too long. Use at most 2000 characters.']
+} as const;
+const refusals: Record<NonNullable<ChatSnapshot['refusal']>, readonly [string, string]> = {
+    'room-not-found': ['部屋が見つかりません。全員が退出したか、期限が切れています。', 'The room is gone: everyone left, or it expired.'],
+    'room-exists': ['部屋を作れませんでした。もう一度試してください。', 'The room could not be created. Try again.'],
+    'not-member': ['この部屋の参加者ではなくなっています。もう一度申し込んでください。', 'You are no longer a member of this room. Ask to join again.'],
+    'room-full': ['部屋がいっぱいです。', 'The room is full.'],
+    denied: ['参加は承認されませんでした。', 'Your request to join was declined.'],
+    expired: ['7日間使わなかったため、部屋を閉じました。', 'The room was closed after 7 days without use.'],
+    'bad-message': ['通信に問題がありました。ページを読み込み直してください。', 'Something went wrong. Reload the page.'],
+    unreachable: ['チャットのサーバーにつながりません。', 'The chat server cannot be reached.']
+};
+const webLink = /https:\/\/[^\s<>"'「」（）、。]+/gu;
+
+export function mountChatPanel(element: HTMLElement, {chat, locale, page, invited, places}: ChatPanelOptions) {
+    const ja = locale.startsWith('ja');
+    const say = (key: keyof typeof words) => words[key][ja ? 0 : 1];
+    const make = <K extends keyof HTMLElementTagNameMap>(tag: K, className = '', ...children: (Node | string)[]) => {
+        const node = element.ownerDocument.createElement(tag);
+        if (className) node.className = className;
+        node.append(...children);
+        return node;
+    };
+    const button = (text: string, press: () => void, className = '') => {
+        const node = make('button', className, text);
+        node.type = 'button';
+        node.addEventListener('click', press);
+        return node;
+    };
+    const root = make('section', 'tw-chat');
+    root.setAttribute('aria-label', say('title'));
+    element.append(root);
+
+    let screen: {name: string; update(state: ChatSnapshot): void; dispose?(): void} | undefined;
+
+    const heading = (...extra: Node[]) => make('header', 'tw-chat-header', make('h2', '', say('title')), ...extra);
+
+    function entrance(state: ChatSnapshot) {
+        const body = make('div', 'tw-chat-entrance');
+        const {saved, refusal} = state;
+        if (refusal) {
+            const notice = make('p', 'tw-chat-notice', refusals[refusal][ja ? 0 : 1]);
+            notice.setAttribute('role', 'alert');
+            body.append(notice);
+        }
+        // An invitation to another room comes before going back to the old one.
+        const back = saved && (!invited || saved.room === invited) ? saved : undefined;
+        if (back) body.append(button(ja ? `「${back.name}」として部屋に戻る` : `Return to the room as “${back.name}”`, () => chat.resume(), 'tw-chat-main'));
+        body.append(make('p', '', say(invited ? 'invited' : 'intro')));
+        const input = make('input');
+        input.required = true;
+        input.autocomplete = 'off';
+        const form = make('form', '', make('label', '', say('name'), input), make('small', '', say('nickname')));
+        const submit = make('button', back ? '' : 'tw-chat-main', say(invited ? 'join' : 'create'));
+        form.append(submit);
+        input.addEventListener('input', () => {
+            const long = [...cleanName(input.value)].length > limits.name;
+            input.setCustomValidity(long ? (ja ? `${limits.name}文字以内にしてください。` : `Use at most ${limits.name} characters.`) : '');
+        });
+        form.addEventListener('submit', event => {
+            event.preventDefault();
+            const name = cleanName(input.value);
+            if (!name) return;
+            if (invited) chat.join(invited, name);
+            else chat.create(name);
+        });
+        body.append(form, make('small', '', say('retention')));
+        root.replaceChildren(heading(), body);
+        return {name: 'out', update() {}};
+    }
+
+    function pause(name: 'connecting' | 'waiting') {
+        const notice = make('p', '', say(name));
+        notice.setAttribute('role', 'status');
+        root.replaceChildren(heading(), make('div', 'tw-chat-entrance', notice, button(say('cancel'), () => chat.leave())));
+        return {name, update() {}};
+    }
+
+    function conversation() {
+        const people = make('ul', 'tw-chat-people');
+        const knocks = make('div', 'tw-chat-knocks');
+        knocks.setAttribute('role', 'status');
+        const question = make('div', 'tw-chat-question');
+        question.hidden = true;
+        const connection = make('p', 'tw-chat-notice', say('reconnecting'));
+        connection.setAttribute('role', 'status');
+        const list = make('ol', 'tw-chat-list');
+        const waiting = make('ol', 'tw-chat-list');
+        const empty = make('p', 'tw-chat-empty', say('empty'));
+        const log = make('div', 'tw-chat-log', empty, list, waiting);
+        log.tabIndex = 0;
+        log.setAttribute('role', 'log');
+        log.setAttribute('aria-label', say('log'));
+        const latest = button(say('latest'), () => {toEnd(); follow();}, 'tw-chat-latest');
+        const notice = make('p', 'tw-chat-notice');
+        notice.setAttribute('role', 'alert');
+        const field = make('textarea');
+        field.rows = 1;
+        field.setAttribute('aria-label', say('write'));
+        field.placeholder = say('write');
+        const attached = make('div', 'tw-chat-attached');
+        const send = make('button', 'tw-chat-main', say('send'));
+        const form = make('form', 'tw-chat-form', attached, field);
+        let place: Place | undefined;
+        let atEnd = true;
+        let shown = 0;
+        let lastDay = '';
+
+        const tell = (text = '') => {notice.textContent = text; notice.hidden = !text;};
+        const attach = (next?: Place) => {
+            place = next;
+            attached.hidden = !place;
+            attached.replaceChildren();
+            if (place) {
+                const remove = button('×', () => {attach(); field.focus();});
+                remove.setAttribute('aria-label', say('removePlace'));
+                attached.append(make('span', '', `📍 ${place.label}`), remove);
+            }
+        };
+        const submit = () => {
+            if ([...field.value.trim()].length > limits.text) return tell(say('tooLong'));
+            if (!chat.say(field.value, place)) return;
+            field.value = '';
+            attach();
+            tell();
+            toEnd();
+            follow();
+        };
+        if (places) form.append(button(say('place'), () => {
+            const current = places.current(locale);
+            tell(current ? '' : say('noPlace'));
+            if (current) attach(current);
+            field.focus();
+        }));
+        form.append(send);
+        form.addEventListener('submit', event => {event.preventDefault(); submit();});
+        field.addEventListener('keydown', event => {
+            // The Enter that settles a kana conversion is not the one that sends; Safari reports it as key 229.
+            if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+            event.preventDefault();
+            submit();
+        });
+        // The editor's shortcuts, such as deleting the selected block, are not for what is typed here.
+        for (const type of keyEvents) root.addEventListener(type, stop);
+
+        const invite = button(say('invite'), async () => {
+            const link = invitationLink(page, chat.snapshot().room!);
+            try {
+                await root.ownerDocument.defaultView!.navigator.clipboard.writeText(link);
+                invite.textContent = say('copied');
+                setTimeout(() => {invite.textContent = say('invite');}, 2000);
+            } catch {
+                // Without permission to write the clipboard, the link is shown for copying by hand.
+                const text = make('input');
+                text.readOnly = true;
+                text.value = link;
+                ask(say('copyLink'), text, button(say('cancel'), () => {question.hidden = true;}));
+                text.select();
+            }
+        });
+        const ask = (text: string, ...answers: Node[]) => {
+            question.replaceChildren(make('p', '', text), ...answers);
+            question.hidden = false;
+        };
+        const leave = button(say('leave'), () => {
+            const last = chat.snapshot().members.length === 1;
+            const stay = button(say('stay'), () => {question.hidden = true; leave.focus();});
+            ask(say(last ? 'leaveLast' : 'leaveAsk'), button(say('leave'), () => chat.leave()), stay);
+            stay.focus();
+        });
+
+        const toEnd = () => {log.scrollTop = log.scrollHeight;};
+        const follow = () => {
+            // A closed drawer has no size: nothing in it has been read.
+            if (!log.clientHeight) return;
+            atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+            latest.hidden = atEnd;
+            if (atEnd && root.ownerDocument.visibilityState === 'visible') chat.read();
+        };
+        log.addEventListener('scroll', follow);
+        const resize = new ResizeObserver(() => {if (atEnd) toEnd(); follow();});
+        resize.observe(log);
+        const visible = () => follow();
+        element.ownerDocument.addEventListener('visibilitychange', visible);
+
+        const linked = (text: string) => {
+            const line = make('p');
+            let from = 0;
+            for (const match of text.matchAll(webLink)) {
+                const link = make('a', '', match[0]);
+                link.href = match[0];
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                line.append(text.slice(from, match.index), link);
+                from = match.index + match[0].length;
+            }
+            line.append(text.slice(from));
+            return line;
+        };
+        const bubble = (text: string, to?: Place) => {
+            const node = make('div', 'tw-chat-bubble');
+            if (text) node.append(linked(text));
+            if (to) {
+                const go = button(`📍 ${to.label}`, async () => tell(await places!.open(to, locale)), 'tw-chat-place');
+                go.disabled = !places;
+                node.append(go);
+            }
+            return node;
+        };
+        const avatar = ({name, color}: Pick<Member, 'name' | 'color'>) => {
+            const node = make('span', 'tw-chat-avatar', [...name][0]!);
+            node.dataset.color = String(color);
+            node.setAttribute('aria-hidden', 'true');
+            return node;
+        };
+        const row = (message: Message, own: boolean) => {
+            const at = new Date(message.at);
+            const time = make('time', '', at.toLocaleTimeString(locale, {hour: '2-digit', minute: '2-digit'}));
+            time.dateTime = at.toISOString();
+            const node = make('li', 'tw-chat-message', avatar(message.from), make('div', 'tw-chat-copy',
+                make('div', 'tw-chat-name', make('span', '', message.from.name), time), bubble(message.text, message.place)));
+            node.dataset.side = own ? 'right' : 'left';
+            return node;
+        };
+        const unsent = (item: Pending, self: Member) => {
+            const node = make('li', 'tw-chat-message', avatar(self), make('div', 'tw-chat-copy',
+                make('div', 'tw-chat-name', make('span', '', say(item.rejected ? 'rejected' : 'sending'))), bubble(item.text, item.place)));
+            if (item.rejected) node.lastElementChild!.append(button(say('again'), () => chat.sayAgain(item.id)));
+            node.dataset.side = 'right';
+            node.dataset.unsent = '';
+            return node;
+        };
+        // Redrawing takes the focus from a button, so each part is redrawn only when its content changes.
+        const parts = new Map<HTMLElement, string>();
+        const redraw = (node: HTMLElement, content: unknown, draw: () => Node[]) => {
+            const key = JSON.stringify(content);
+            if (parts.get(node) === key) return;
+            parts.set(node, key);
+            node.replaceChildren(...draw());
+        };
+
+        attach();
+        tell();
+        latest.hidden = true;
+        root.replaceChildren(heading(make('div', 'tw-chat-tools', invite, leave), people), question, knocks, connection,
+            make('div', 'tw-chat-conversation', log, latest), notice, form);
+        return {
+            name: 'in',
+            update({phase, members, knocks: asking, messages, pending, self}: ChatSnapshot) {
+                connection.hidden = phase === 'in';
+                redraw(people, members, () => members.map(member => {
+                    const note = [member.id === self && say('you'), !member.online && say('offline')].filter(Boolean).join(ja ? '・' : ', ');
+                    const node = make('li', '', member.name + (note && (ja ? `（${note}）` : ` (${note})`)));
+                    node.dataset.online = String(member.online);
+                    return node;
+                }));
+                redraw(knocks, asking, () => asking.map(({id, name}) => make('div', '',
+                    make('span', '', ja ? `「${name}」さんが参加を申し込んでいます。` : `“${name}” asks to join.`),
+                    button(say('admit'), () => chat.admit(id)), button(say('deny'), () => chat.deny(id)))));
+                for (const message of messages.slice(shown)) {
+                    const day = new Date(message.at).toLocaleDateString(locale, {month: 'long', day: 'numeric', weekday: 'short'});
+                    if (day !== lastDay) list.append(make('li', 'tw-chat-day', make('span', '', day)));
+                    lastDay = day;
+                    list.append(row(message, message.from.id === self));
+                }
+                shown = messages.length;
+                const me = members.find(member => member.id === self);
+                redraw(waiting, pending, () => me ? pending.map(item => unsent(item, me)) : []);
+                empty.hidden = messages.length > 0 || pending.length > 0;
+                if (atEnd) toEnd();
+                follow();
+            },
+            dispose() {
+                resize.disconnect();
+                element.ownerDocument.removeEventListener('visibilitychange', visible);
+                for (const type of keyEvents) root.removeEventListener(type, stop);
+            }
+        };
+    }
+
+    const render = () => {
+        const state = chat.snapshot();
+        const name = state.phase === 'reconnecting' ? 'in' : state.phase;
+        if (screen?.name !== name) {
+            screen?.dispose?.();
+            screen = name === 'in' ? conversation() : name === 'out' ? entrance(state) : pause(name);
+        }
+        // Showing the messages marks them as read, which reports a change while this one is drawn.
+        screen!.update(chat.snapshot());
+    };
+    const unsubscribe = chat.subscribe(render);
+    render();
+    return {
+        dispose() {
+            unsubscribe();
+            screen?.dispose?.();
+            root.remove();
+        }
+    };
+}
+
+const keyEvents = ['keydown', 'keyup', 'keypress'] as const;
+/** Keeps plain keys from the editor. Combinations such as Ctrl+S still save the project. */
+function stop(event: KeyboardEvent) {if (!event.ctrlKey && !event.metaKey) event.stopPropagation();}

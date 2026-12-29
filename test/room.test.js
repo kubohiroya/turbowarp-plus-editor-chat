@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MPL-2.0
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {ChatRoom, retention} from '../dist/relay/room.js';
+import {limits} from '../dist/protocol.js';
+
+function memory() {
+    const data = new Map(), store = {
+        data, alarm: undefined,
+        get: async key => structuredClone(data.get(key)), put: async (key, value) => {data.set(key, structuredClone(value));},
+        delete: async key => data.delete(key), deleteAll: async () => data.clear(),
+        list: async ({prefix}) => new Map([...data].filter(([key]) => key.startsWith(prefix)).sort(([a], [b]) => a < b ? -1 : 1)),
+        setAlarm: async at => {store.alarm = at;}
+    };
+    return store;
+}
+function setup() {
+    const store = memory(), peers = new Set(), clock = {now: 1_000_000};
+    const world = {store, clock, room: new ChatRoom(store, () => peers, () => clock.now),
+        // The Durable Object slept and woke: only storage and connections are left.
+        sleep() {world.room = new ChatRoom(store, () => peers, () => clock.now);},
+        connect() {
+            const peer = {state: null, got: [], open: true, send: text => peer.got.push(JSON.parse(text)),
+                close() {peer.open = false; peers.delete(peer);},
+                say: message => world.room.receive(peer, typeof message === 'string' ? message : JSON.stringify(message)),
+                last: type => peer.got.findLast(item => item.type === type),
+                async drop() {peers.delete(peer); await world.room.closed(peer);}};
+            peers.add(peer);
+            return peer;
+        },
+        async create(name = 'さくら') {const peer = world.connect(); await peer.say({type: 'hello', name, create: true}); return peer;},
+        async enter(host, name) {
+            const peer = world.connect();
+            await peer.say({type: 'hello', name});
+            await host.say({type: 'admit', id: host.last('knocks').knocks.at(-1).id});
+            return peer;
+        }};
+    return world;
+}
+const text = (id, words = id) => ({type: 'say', id, text: words});
+
+test('someone with the link hears and says nothing until a member lets them in', async () => {
+    const world = setup(), host = await world.create();
+    await host.say(text('1', '秘密'));
+    const guest = world.connect();
+    await guest.say({type: 'hello', name: 'そら'});
+    await host.say(text('2', 'まだ秘密'));
+    assert.deepEqual(guest.got, [{type: 'waiting'}]);
+    const [knock] = host.last('knocks').knocks;
+    assert.equal(knock.name, 'そら');
+    await host.say({type: 'admit', id: knock.id});
+    const welcome = guest.last('welcome');
+    assert.deepEqual(welcome.messages.map(item => item.text), ['秘密', 'まだ秘密']);
+    assert.ok(welcome.token);
+    assert.deepEqual(host.last('knocks').knocks, []);
+    assert.deepEqual(host.last('members').members.map(item => [item.name, item.online]), [['さくら', true], ['そら', true]]);
+    // The secret of a member is never told to others, nor kept as it is.
+    assert.doesNotMatch(JSON.stringify(host.got), new RegExp(welcome.token));
+    assert.doesNotMatch(JSON.stringify([...world.store.data]), new RegExp(welcome.token));
+});
+
+test('a person waiting cannot speak or let themselves in', async () => {
+    const world = setup(), host = await world.create();
+    for (const attempt of [text('x'), {type: 'admit', id: 'x'}, {type: 'hello', name: 'b', create: true}]) {
+        const guest = world.connect();
+        await guest.say({type: 'hello', name: 'a'});
+        await guest.say(attempt);
+        assert.equal(guest.last('refused').code, 'bad-message');
+        assert.equal(guest.open, false);
+        assert.deepEqual(host.last('knocks').knocks, []);
+    }
+    assert.equal(host.last('said'), undefined);
+});
+
+test('a declined request ends, and the room goes on', async () => {
+    const world = setup(), host = await world.create(), guest = world.connect();
+    await guest.say({type: 'hello', name: 'だれか'});
+    await host.say({type: 'deny', id: host.last('knocks').knocks[0].id});
+    assert.equal(guest.last('refused').code, 'denied');
+    assert.equal(host.last('members')?.members.length ?? 1, 1);
+});
+
+test('a room is made on purpose only, and once', async () => {
+    const world = setup(), early = world.connect();
+    await early.say({type: 'hello', name: 'a'});
+    assert.equal(early.last('refused').code, 'room-not-found');
+    await world.create();
+    assert.equal((await world.create('b')).last('refused').code, 'room-exists');
+});
+
+test('a member returns after the relay slept, without approval, and gets what was missed', async () => {
+    const world = setup(), host = await world.create(), guest = await world.enter(host, 'そら');
+    const {self, token} = guest.last('welcome');
+    await host.say(text('1'));
+    await guest.drop();
+    assert.deepEqual(host.last('members').members.map(item => item.online), [true, false]);
+    world.sleep();
+    await host.say(text('2'));
+    const back = world.connect();
+    await back.say({type: 'hello', name: 'そら', member: {id: self, token}, after: 1});
+    assert.deepEqual(back.last('welcome').messages.map(item => [item.seq, item.text]), [[2, '2']]);
+    assert.deepEqual(host.last('members').members.map(item => item.online), [true, true]);
+    const thief = world.connect();
+    await thief.say({type: 'hello', name: 'そら', member: {id: self, token: 'guess'}});
+    assert.equal(thief.last('refused').code, 'not-member');
+});
+
+test('a message sent again after a lost answer appears once', async () => {
+    const world = setup(), host = await world.create(), guest = await world.enter(host, 'そら');
+    await host.say(text('same'));
+    world.sleep();
+    await host.say(text('same'));
+    assert.equal(guest.got.filter(item => item.type === 'said').length, 1);
+    assert.equal(host.got.filter(item => item.type === 'said').length, 2);
+    // Another member's message may happen to have the same id.
+    await guest.say(text('same'));
+    assert.equal(host.last('said').message.seq, 2);
+});
+
+test('the author, order and time come from the relay, whatever the message claims', async () => {
+    const world = setup(), host = await world.create();
+    await host.say({...text('1'), from: {id: 'x', name: '先生'}, seq: 99, at: 1, place: {target: 'ネコ', block: 'b', label: 'ネコ', extra: 1}});
+    const {message} = host.last('said');
+    assert.deepEqual([message.from.name, message.seq, message.at], ['さくら', 1, world.clock.now]);
+    assert.deepEqual(message.place, {target: 'ネコ', label: 'ネコ', block: 'b'});
+});
+
+test('too many messages at once are turned back one by one, and later ones pass', async () => {
+    const world = setup(), host = await world.create();
+    for (let i = 0; i < 12; i++) await host.say(text(String(i)));
+    assert.deepEqual(host.got.filter(item => item.type === 'rejected').map(item => item.id), ['10', '11']);
+    world.clock.now += 1000;
+    await host.say(text('10'));
+    assert.equal(host.last('said').message.text, '10');
+});
+
+test('only the newest messages are kept', async () => {
+    const world = setup(), host = await world.create();
+    for (let i = 0; i < limits.messages + 3; i++) {world.clock.now += 1000; await host.say(text(String(i)));}
+    assert.equal([...world.store.data.keys()].filter(key => key.startsWith('message:')).length, limits.messages);
+    world.sleep();
+    const {self, token} = host.last('welcome'), back = world.connect();
+    await back.say({type: 'hello', name: 'a', member: {id: self, token}});
+    assert.equal(back.last('welcome').messages[0].text, '3');
+    assert.equal(back.last('welcome').messages.at(-1).seq, limits.messages + 3);
+});
+
+test('leaving closes the member\'s other tabs, and the last one to leave erases everything', async () => {
+    const world = setup(), host = await world.create(), guest = await world.enter(host, 'そら');
+    const {self, token} = guest.last('welcome'), tab = world.connect();
+    await tab.say({type: 'hello', name: 'そら', member: {id: self, token}});
+    await guest.say({type: 'leave'});
+    assert.deepEqual([guest.open, tab.open, host.open], [false, false, true]);
+    assert.deepEqual(host.last('members').members.map(item => item.name), ['さくら']);
+    const waiting = world.connect();
+    await waiting.say({type: 'hello', name: 'あとから'});
+    await host.say({type: 'leave'});
+    assert.equal(waiting.last('refused').code, 'room-not-found');
+    assert.equal(world.store.data.size, 0);
+});
+
+test('a room is erased a week after it was last used, not a week after it began', async () => {
+    const world = setup(), host = await world.create();
+    world.clock.now += retention - 1000;
+    await host.say(text('1'));
+    world.clock.now += 1000;
+    await world.room.expire();
+    assert.equal(host.open, true);
+    world.clock.now = world.store.alarm;
+    await world.room.expire();
+    assert.equal(host.last('refused').code, 'expired');
+    assert.equal(world.store.data.size, 0);
+});
+
+test('frames that are not valid end the connection', async () => {
+    const long = 'あ'.repeat(limits.text + 1);
+    for (const frame of ['{', 'null', '[]', '{"type":"other"}', text('1', long), text('1', '  '), {...text('1'), place: {target: 1, label: 'x'}}]) {
+        const world = setup(), host = await world.create();
+        await host.say(frame);
+        assert.equal(host.last('refused')?.code, 'bad-message', JSON.stringify(frame).slice(0, 40));
+    }
+    for (const name of ['', ' \u202e ', 'x'.repeat(limits.name + 1), 7]) {
+        const peer = setup().connect();
+        await peer.say({type: 'hello', name, create: true});
+        assert.equal(peer.last('refused').code, 'bad-message');
+    }
+});
