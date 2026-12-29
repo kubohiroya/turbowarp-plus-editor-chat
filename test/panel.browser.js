@@ -49,8 +49,17 @@ test('a conversation about a block, from the invitation to the block in the othe
     await b.getByText('ネコの動きが速すぎるかも').waitFor();
     assert.equal(await field(a).inputValue(), '');
     await b.getByRole('button', {name: 'ボール', exact: true}).click();
+    // The button names what is selected at the moment.
+    await a.getByRole('button', {name: 'ステージ', exact: true}).click();
+    await a.getByRole('button', {name: '選んだステージを見てもらう', exact: true}).waitFor();
+    await a.getByRole('button', {name: 'ネコ', exact: true}).click();
+    await a.getByRole('button', {name: '選んだスプライトを見てもらう', exact: true}).waitFor();
     await a.getByRole('button', {name: '15 度回す'}).click();
-    await press(a, '今の場所を付ける');
+    if (shots) await a.screenshot({path: `${shots}/label.png`});
+    await press(a, '選んだブロックを見てもらう');
+    await a.getByText('送信すると、相手に見てもらえます。').waitFor();
+    assert.equal(await b.locator('.tw-chat-place').count(), 0);
+    if (shots) await a.screenshot({path: `${shots}/attached.png`});
     await field(a).fill('ここを 5 度にしてみない？');
     await press(a, '送信');
     const place = b.getByRole('button', {name: '📍 ネコ: 15 度回す'});
