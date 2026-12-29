@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 /** The conversation as the lessons show it: a dark heading, a light blue log and a speech bubble for each message. */
 import type {Chat, ChatSnapshot, Pending} from './chat.js';
+import {projectFocusStage} from '@kubohiroya/turbowarp-plus-editor-project-model/project-focus';
 import {invitationLink} from './invitation.js';
 import type {Places} from './places.js';
 import {cleanName, limits, type Member, type Message, type Place} from './protocol.js';
@@ -45,8 +46,11 @@ const words = {
     latest: ['会話の末尾へ ↓', 'Latest messages ↓'],
     write: ['メッセージ', 'Message'],
     send: ['送信', 'Send'],
-    place: ['今の場所を付ける', 'Add current place'],
-    removePlace: ['場所を外す', 'Remove the place'],
+    showBlock: ['選んだブロックを見てもらう', 'Show them the selected block'],
+    showSprite: ['選んだスプライトを見てもらう', 'Show them the selected sprite'],
+    showStage: ['選んだステージを見てもらう', 'Show them the selected stage'],
+    attachedHint: ['送信すると、相手に見てもらえます。', 'They can see it once you send.'],
+    removePlace: ['見てもらうのをやめる', 'Do not show it'],
     noPlace: ['スプライトを選んでから押してください。', 'Select a sprite first.'],
     sending: ['送信中', 'Sending'],
     rejected: ['送れませんでした', 'Not sent'],
@@ -167,7 +171,7 @@ export function mountChatPanel(element: HTMLElement, {chat, locale, page, invite
             if (place) {
                 const remove = button('×', () => {attach(); field.focus();});
                 remove.setAttribute('aria-label', say('removePlace'));
-                attached.append(make('span', '', `📍 ${place.label}`), remove);
+                attached.append(make('span', '', `📍 ${place.label}`), remove, make('small', '', say('attachedHint')));
             }
         };
         const submit = () => {
@@ -179,12 +183,26 @@ export function mountChatPanel(element: HTMLElement, {chat, locale, page, invite
             toEnd();
             follow();
         };
-        if (places) form.append(button(say('place'), () => {
-            const current = places.current(locale);
-            tell(current ? '' : say('noPlace'));
-            if (current) attach(current);
-            field.focus();
-        }));
+        // The button names what it would point at. The editor has no event for every way the selection changes.
+        let following: ReturnType<typeof setInterval> | undefined;
+        if (places) {
+            const point = button('', () => {
+                const current = places.current(locale);
+                tell(current ? '' : say('noPlace'));
+                if (current) attach(current);
+                field.focus();
+            });
+            const name = () => {
+                const current = places.current(locale);
+                const text = say(current?.block ? 'showBlock' : current?.target === projectFocusStage ? 'showStage' : 'showSprite');
+                if (point.textContent !== text) point.textContent = text;
+            };
+            name();
+            following = setInterval(name, 200);
+            point.addEventListener('pointerenter', name);
+            point.addEventListener('focus', name);
+            form.append(point);
+        }
         form.append(send);
         form.addEventListener('submit', event => {event.preventDefault(); submit();});
         field.addEventListener('keydown', event => {
@@ -324,6 +342,7 @@ export function mountChatPanel(element: HTMLElement, {chat, locale, page, invite
                 follow();
             },
             dispose() {
+                clearInterval(following);
                 resize.disconnect();
                 element.ownerDocument.removeEventListener('visibilitychange', visible);
                 for (const type of keyEvents) root.removeEventListener(type, stop);

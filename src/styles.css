@@ -52,6 +52,7 @@
 .tw-chat-form{display:flex;flex-wrap:wrap;justify-content:space-between;gap:7px;padding:9px 13px;background:#f7fbff;border-block-start:1px solid #aec3dc}
 .tw-chat-form textarea{resize:none;field-sizing:content;min-block-size:38px;max-block-size:8em}
 .tw-chat-form .tw-chat-main{margin-inline-start:auto}
-.tw-chat-attached{display:flex;align-items:center;gap:6px;inline-size:100%;font-size:13px}
+.tw-chat-attached{display:flex;flex-wrap:wrap;align-items:center;gap:6px;inline-size:100%;font-size:13px}
 .tw-chat-attached button{min-block-size:24px;padding:0 8px}
+.tw-chat-attached small{inline-size:100%}
 @media(pointer:coarse){.tw-chat button{min-block-size:44px}}

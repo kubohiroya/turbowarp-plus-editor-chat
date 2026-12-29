@@ -10,7 +10,7 @@ The project itself is not shared or synchronized: everyone edits their own copy,
 
 1. Enter a name, create a room and send the invitation link. No account is needed.
 2. Whoever opens the link enters a name and asks to join. They read nothing until someone in the room lets them in.
-3. "Add current place" attaches the selected block or sprite to a message. Pressing it opens the same place in the reader's own copy, or says that the copy does not have it.
+3. The button under the message field attaches the selected block, sprite or stage to a message. It names what is selected, such as "Show them the selected block". Pressing it opens the same place in the reader's own copy, or says that the copy does not have it.
 4. You can keep writing while the connection is lost. The messages arrive once, in order, after it returns.
 
 Members are equals; the person who created the room has no special rights. Names are what people typed, and are not verified.
