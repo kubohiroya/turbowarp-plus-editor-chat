@@ -4,8 +4,16 @@ main = "dist/relay/worker.js"
 compatibility_date = "2026-12-01"
 
 [vars]
-# Pages that may connect, separated by commas.
-ALLOWED_ORIGINS = "https://kubohiroya.github.io"
+# Pages that may connect, separated by commas. The second one is TurboWarp Plus Desktop.
+ALLOWED_ORIGINS = "https://kubohiroya.github.io,tw-editor://."
+
+# Whether the members encrypt what they say, so that whoever runs this relay cannot read it. For new rooms:
+#   required           always encrypted
+#   recommended        the maker of the room chooses; encryption is suggested
+#   optional           the maker of the room chooses
+#   plain-recommended  the maker of the room chooses; no encryption is suggested
+#   plain-required     never encrypted, for example where a teacher has to be able to look after the conversations
+ENCRYPTION = "recommended"
 
 [[durable_objects.bindings]]
 name = "CHAT_ROOMS"

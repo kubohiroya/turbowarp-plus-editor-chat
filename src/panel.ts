@@ -3,14 +3,15 @@
 import type {Chat, ChatSnapshot, Pending} from './chat.js';
 import {projectFocusStage} from '@kubohiroya/turbowarp-plus-editor-project-model/project-focus';
 import {drawIcon} from './icon.js';
-import {invitationLink} from './invitation.js';
+import {invitationLink, pastedInvitation, readInvitation} from './invitation.js';
 import type {Places} from './places.js';
 import type {Profile} from './profile.js';
+import type {Rooms} from './rooms.js';
 import {openProfileDialog} from './profile-dialog.js';
-import {cleanName, limits, type Member, type Message, type Place} from './protocol.js';
+import {cleanName, limits, permits, type EncryptionPolicy, type Member, type Message, type Place} from './protocol.js';
 
 export interface ChatPanelOptions {
-    chat: Chat;
+    rooms: Rooms;
     locale: string;
     /** The page an invitation opens, without a fragment. */
     page: string;
@@ -24,6 +25,12 @@ export interface ChatPanelOptions {
 
 const words = {
     title: ['チャット', 'Chat'],
+    rooms: ['部屋', 'Rooms'],
+    addRoom: ['＋ 部屋を追加', '+ Add a room'],
+    full: ['同時に入れる部屋は10までです。どれかを退出してください。', 'You can be in 10 rooms at once. Leave one of them first.'],
+    roomTitle: ['部屋の名前', 'Name of the room'],
+    unnamed: ['名前のない部屋', 'Unnamed room'],
+    asking: ['申し込み中の部屋', 'Room you asked to join'],
     intro: ['離れた場所にいる仲間と、話しながら作品を作れます。作品そのものは共有しません。', 'Talk with collaborators elsewhere while you work. The project itself is not shared.'],
     invited: ['チャットに招待されています。名前を入れて、参加を申し込んでください。', 'You are invited to a chat. Enter a name and ask to join.'],
     name: ['表示する名前', 'Name to show'],
@@ -31,8 +38,22 @@ const words = {
     profile: ['名前とアイコンを設定', 'Set name and icon'],
     account: ['GitHubのアイコンが相手に見えます。あなたのGitHubアカウントがわかることがあります。', 'Others see your GitHub icon and may find out which account is yours.'],
     picture: ['このアイコンが相手に見えます。', 'Others see this icon.'],
+    link: ['招待リンク（もらったときだけ）', 'Invitation link (if you were sent one)'],
+    badLink: ['招待リンクをそのまま貼り付けてください。', 'Paste the invitation link as you received it.'],
     create: ['新しい部屋を作る', 'Create a room'],
     join: ['参加を申し込む', 'Ask to join'],
+    way: ['会話の守り方', 'How the conversation is protected'],
+    encrypt: ['暗号化する', 'Encrypt'],
+    encryptAbout: ['部屋の参加者だけが読めます。中継サーバーの管理者も読めません。', 'Only the members of the room can read it, not even the operator of the relay server.'],
+    plain: ['暗号化しない', 'Do not encrypt'],
+    plainAbout: ['中継サーバーの管理者も読めます。', 'The operator of the relay server can read it too.'],
+    suggested: ['（管理者のおすすめ）', ' (suggested by the operator)'],
+    mustEncrypt: ['会話は暗号化されます。中継サーバーの管理者も読めません。', 'The conversation is encrypted. Not even the operator of the relay server can read it.'],
+    mustPlain: ['会話は暗号化されません。中継サーバーの管理者も読めます。', 'The conversation is not encrypted. The operator of the relay server can read it too.'],
+    visible: ['名前・アイコン・送った時刻は、暗号化しても管理者に見えます。', 'The operator still sees names, icons and when messages were sent.'],
+    isEncrypted: ['🔒 暗号化', '🔒 Encrypted'],
+    isPlain: ['暗号化なし', 'Not encrypted'],
+    unreadable: ['このメッセージは読めません。', 'This message cannot be read.'],
     retention: ['会話は中継サーバーに保存され、全員が退出したとき、または7日間使わなかったときに消えます。', 'The relay server keeps the conversation until everyone leaves, or for 7 days without use.'],
     connecting: ['接続しています…', 'Connecting…'],
     waiting: ['参加を申し込みました。部屋にいる人の承認を待っています。', 'You asked to join. Waiting for someone in the room to let you in.'],
@@ -73,11 +94,13 @@ const refusals: Record<NonNullable<ChatSnapshot['refusal']>, readonly [string, s
     denied: ['参加は承認されませんでした。', 'Your request to join was declined.'],
     expired: ['7日間使わなかったため、部屋を閉じました。', 'The room was closed after 7 days without use.'],
     'bad-message': ['通信に問題がありました。ページを読み込み直してください。', 'Something went wrong. Reload the page.'],
+    'mode-not-allowed': ['この中継サーバーでは、選んだ守り方の部屋を作れません。もう一度選んでください。', 'This relay server does not permit such a room. Choose again.'],
+    'wrong-mode': ['招待リンクが途中で切れているようです。もう一度、全体をコピーして貼り付けてください。', 'The invitation link seems to be cut off. Copy all of it and paste it again.'],
     unreachable: ['チャットのサーバーにつながりません。', 'The chat server cannot be reached.']
 };
 const webLink = /https:\/\/[^\s<>"'「」（）、。]+/gu;
 
-export function mountChatPanel(element: HTMLElement, {chat, locale, page, invited, places, profile}: ChatPanelOptions) {
+export function mountChatPanel(element: HTMLElement, {rooms, locale, page, invited, places, profile}: ChatPanelOptions) {
     const ja = locale.startsWith('ja');
     const say = (key: keyof typeof words) => words[key][ja ? 0 : 1];
     const make = <K extends keyof HTMLElementTagNameMap>(tag: K, className = '', ...children: (Node | string)[]) => {
@@ -94,28 +117,47 @@ export function mountChatPanel(element: HTMLElement, {chat, locale, page, invite
     };
     const root = make('section', 'tw-chat');
     root.setAttribute('aria-label', say('title'));
+    const bar = make('nav', 'tw-chat-rooms'), view = make('div', 'tw-chat-view');
+    bar.setAttribute('aria-label', say('rooms'));
+    root.append(bar, view);
     element.append(root);
+    const titleOf = ({title, phase}: ChatSnapshot) => title || say(phase === 'waiting' || phase === 'connecting' ? 'asking' : 'unnamed');
 
-    let screen: {name: string; update(state: ChatSnapshot): void; dispose?(): void} | undefined;
+    /** Why the room that was on show ended. */
+    let ended: ChatSnapshot | undefined;
+    let screen: {name: string; chat?: Chat; update(state: ChatSnapshot): void; dispose?(): void} | undefined;
 
-    const heading = (...extra: Node[]) => make('header', 'tw-chat-header', make('h2', '', say('title')), ...extra);
+    const heading = (title: string, ...extra: Node[]) => make('header', 'tw-chat-header', make('h2', '', title), ...extra);
 
-    function entrance(state: ChatSnapshot) {
+    function entrance() {
         const body = make('div', 'tw-chat-entrance');
-        const {saved, refusal} = state;
+        const saved = rooms.saved(), refusal = ended?.refusal;
         if (refusal) {
-            const notice = make('p', 'tw-chat-notice', refusals[refusal][ja ? 0 : 1]);
+            const notice = make('p', 'tw-chat-notice', (ended!.title ? (ja ? `「${ended!.title}」: ` : `“${ended!.title}”: `) : '') + refusals[refusal][ja ? 0 : 1]);
             notice.setAttribute('role', 'alert');
             body.append(notice);
         }
         // An invitation to another room comes before going back to the old one.
-        const back = saved && (!invited || saved.room === invited) ? saved : undefined;
-        if (back) body.append(button(ja ? `「${back.name}」として部屋に戻る` : `Return to the room as “${back.name}”`, () => chat.resume(), 'tw-chat-main'));
+        const back = invited ? saved.filter(item => item.room === readInvitation(invited!).room) : saved;
+        if (rooms.full) {
+            body.append(make('p', '', say('full')));
+            view.replaceChildren(heading(say('title')), body);
+            return {name: 'out', update() {}};
+        }
+        if (back.length) {
+            const quoted = back.map(item => ja ? `「${item.title || say('unnamed')}」` : `“${item.title || say('unnamed')}”`);
+            body.append(button(back.length > 1 ? (ja ? `前にいた${back.length}つの部屋に戻る` : `Return to your ${back.length} rooms`) :
+                (ja ? `${quoted[0]}に戻る` : `Return to ${quoted[0]}`), () => {
+                if (invited) rooms.join(invited, back[0]!.name);
+                else rooms.resume();
+            }, 'tw-chat-main'));
+            if (back.length > 1) body.append(make('small', '', quoted.join(ja ? '' : ', ')));
+        }
         body.append(make('p', '', say(invited ? 'invited' : 'intro')));
         const input = make('input');
         input.required = true;
         input.autocomplete = 'off';
-        input.value = profile?.get().name ?? '';
+        input.value = profile?.get().name || rooms.name;
         const form = make('form', '', make('label', '', say('name'), input), make('small', '', say('nickname')));
         let stop: (() => void) | undefined;
         if (profile) {
@@ -126,7 +168,7 @@ export function mountChatPanel(element: HTMLElement, {chat, locale, page, invite
                 drawIcon(portrait, cleanName(input.value), icon);
                 seen.textContent = say(icon && 'github' in icon ? 'account' : 'picture');
             };
-            let known = input.value;
+            let known = profile.get().name;
             stop = profile.subscribe(() => {
                 // A name typed here is kept, unless the settings now have another one.
                 if (profile.get().name !== known) input.value = known = profile.get().name;
@@ -137,32 +179,98 @@ export function mountChatPanel(element: HTMLElement, {chat, locale, page, invite
             form.append(make('div', 'tw-chat-preview', portrait, seen),
                 button(say('profile'), () => {openProfileDialog(root.ownerDocument, {profile, locale});}));
         }
-        const submit = make('button', back ? '' : 'tw-chat-main', say(invited ? 'join' : 'create'));
-        form.append(submit);
+        const submit = make('button', back.length ? '' : 'tw-chat-main', say(invited ? 'join' : 'create'));
+        // The desktop application is not opened by an invitation, so the link can be given to it here.
+        const link = invited ? undefined : make('input');
+        if (link) {
+            link.autocomplete = 'off';
+            link.spellcheck = false;
+            link.addEventListener('input', () => {
+                const text = link.value.trim();
+                link.setCustomValidity(text && !pastedInvitation(text) ? say('badLink') : '');
+                submit.textContent = say(text ? 'join' : 'create');
+                titled.hidden = Boolean(text);
+                showWay();
+            });
+            form.append(make('label', '', say('link'), link));
+        }
+        const title = make('input');
+        title.autocomplete = 'off';
+        const titled = make('label', '', say('roomTitle'), title);
+        titled.hidden = Boolean(invited);
+        // Without a name of its own, the room is called after its maker.
+        const usual = () => {
+            const name = cleanName(input.value);
+            return name && [...(ja ? `${name}の部屋` : `${name}'s room`)].slice(0, limits.title).join('');
+        };
+        const suggest = () => {title.placeholder = usual();};
+        input.addEventListener('input', suggest);
+        suggest();
+        title.addEventListener('input', () => {
+            const long = [...cleanName(title.value)].length > limits.title;
+            title.setCustomValidity(long ? (ja ? `${limits.title}文字以内にしてください。` : `Use at most ${limits.title} characters.`) : '');
+        });
+        form.append(titled);
+        // Whoever makes the room chooses among what the operator permits; an invitation says what the room is.
+        const way = make('div', 'tw-chat-way');
+        let policy: EncryptionPolicy | undefined;
+        let encrypted = true;
+        const showWay = () => {
+            const to = invited ?? pastedInvitation(link!.value);
+            const only = to ? Boolean(readInvitation(to).key) : policy && (!permits(policy, false) || (!permits(policy, true) ? false : undefined));
+            way.hidden = !to && !policy;
+            if (way.hidden) return;
+            if (only !== undefined) {
+                way.replaceChildren(make('p', '', say(only ? 'mustEncrypt' : 'mustPlain')), ...only ? [make('small', '', say('visible'))] : []);
+                return;
+            }
+            const choice = make('fieldset', '', make('legend', '', say('way')));
+            for (const value of policy === 'plain-recommended' ? [false, true] : [true, false]) {
+                const radio = make('input');
+                radio.type = 'radio';
+                radio.name = 'tw-chat-way';
+                radio.checked = value === encrypted;
+                radio.addEventListener('change', () => {encrypted = value;});
+                const suggested = policy === (value ? 'recommended' : 'plain-recommended');
+                choice.append(make('label', '', radio, make('span', '', say(value ? 'encrypt' : 'plain') + (suggested ? say('suggested') : ''),
+                    make('small', '', say(value ? 'encryptAbout' : 'plainAbout')))));
+            }
+            way.replaceChildren(choice, make('small', '', say('visible')));
+        };
+        const asked = invited ? undefined : rooms.policy().then(answer => {
+            policy = answer;
+            encrypted = !answer?.startsWith('plain');
+            showWay();
+        });
+        showWay();
+        form.append(way, submit);
         input.addEventListener('input', () => {
             const long = [...cleanName(input.value)].length > limits.name;
             input.setCustomValidity(long ? (ja ? `${limits.name}文字以内にしてください。` : `Use at most ${limits.name} characters.`) : '');
         });
-        form.addEventListener('submit', event => {
+        form.addEventListener('submit', async event => {
             event.preventDefault();
             const name = cleanName(input.value);
             if (!name) return;
-            if (invited) chat.join(invited, name);
-            else chat.create(name);
+            const to = invited ?? pastedInvitation(link!.value);
+            if (to) return void rooms.join(to, name);
+            submit.disabled = true;
+            await asked;
+            rooms.create(name, {encrypted, title: cleanName(title.value) || usual()});
         });
         body.append(form, make('small', '', say('retention')));
-        root.replaceChildren(heading(), body);
+        view.replaceChildren(heading(say('title')), body);
         return {name: 'out', update() {}, dispose: stop};
     }
 
-    function pause(name: 'connecting' | 'waiting') {
+    function pause(chat: Chat, name: 'connecting' | 'waiting') {
         const notice = make('p', '', say(name));
         notice.setAttribute('role', 'status');
-        root.replaceChildren(heading(), make('div', 'tw-chat-entrance', notice, button(say('cancel'), () => chat.leave())));
-        return {name, update() {}};
+        view.replaceChildren(heading(titleOf(chat.snapshot())), make('div', 'tw-chat-entrance', notice, button(say('cancel'), () => chat.leave())));
+        return {name, chat, update() {}};
     }
 
-    function conversation() {
+    function conversation(chat: Chat) {
         const people = make('ul', 'tw-chat-people');
         const knocks = make('div', 'tw-chat-knocks');
         knocks.setAttribute('role', 'status');
@@ -183,7 +291,8 @@ export function mountChatPanel(element: HTMLElement, {chat, locale, page, invite
         const field = make('textarea');
         field.rows = 1;
         field.setAttribute('aria-label', say('write'));
-        field.placeholder = say('write');
+        const called = titleOf(chat.snapshot());
+        field.placeholder = ja ? `「${called}」へのメッセージ` : `Message to “${called}”`;
         const attached = make('div', 'tw-chat-attached');
         const send = make('button', 'tw-chat-main', say('send'));
         const form = make('form', 'tw-chat-form', attached, field);
@@ -193,8 +302,12 @@ export function mountChatPanel(element: HTMLElement, {chat, locale, page, invite
         let lastDay = '';
 
         const tell = (text = '') => {notice.textContent = text; notice.hidden = !text;};
+        // What is being written stays with its room, also while another room is on show or the panel is closed.
+        const keep = () => {drafts.set(chat, {text: field.value, place});};
+        field.addEventListener('input', keep);
         const attach = (next?: Place) => {
             place = next;
+            keep();
             attached.hidden = !place;
             attached.replaceChildren();
             if (place) {
@@ -240,11 +353,8 @@ export function mountChatPanel(element: HTMLElement, {chat, locale, page, invite
             event.preventDefault();
             submit();
         });
-        // The editor's shortcuts, such as deleting the selected block, are not for what is typed here.
-        for (const type of keyEvents) root.addEventListener(type, stop);
-
         const invite = button(say('invite'), async () => {
-            const link = invitationLink(page, chat.snapshot().room!);
+            const link = invitationLink(page, chat.invitation()!);
             try {
                 await root.ownerDocument.defaultView!.navigator.clipboard.writeText(link);
                 invite.textContent = say('copied');
@@ -315,12 +425,13 @@ export function mountChatPanel(element: HTMLElement, {chat, locale, page, invite
             node.setAttribute('aria-hidden', 'true');
             return node;
         };
+        const words = (message: Message) => message.unreadable ? say('unreadable') : message.text;
         const row = (message: Message, own: boolean) => {
             const at = new Date(message.at);
             const time = make('time', '', at.toLocaleTimeString(locale, {hour: '2-digit', minute: '2-digit'}));
             time.dateTime = at.toISOString();
             const node = make('li', 'tw-chat-message', avatar(message.from), make('div', 'tw-chat-copy',
-                make('div', 'tw-chat-name', make('span', '', message.from.name), time), bubble(message.text, message.place)));
+                make('div', 'tw-chat-name', make('span', '', message.from.name), time), bubble(words(message), message.place)));
             node.dataset.side = own ? 'right' : 'left';
             return node;
         };
@@ -341,13 +452,18 @@ export function mountChatPanel(element: HTMLElement, {chat, locale, page, invite
             node.replaceChildren(...draw());
         };
 
-        attach();
+        const {encrypted} = chat.snapshot();
+        const mode = make('span', 'tw-chat-mode', say(encrypted ? 'isEncrypted' : 'isPlain'));
+        mode.title = say(encrypted ? 'mustEncrypt' : 'mustPlain');
+        const draft = drafts.get(chat);
+        field.value = draft?.text ?? '';
+        attach(draft?.place);
         tell();
         latest.hidden = true;
-        root.replaceChildren(heading(make('div', 'tw-chat-tools', invite, leave), people), question, knocks, connection,
+        view.replaceChildren(heading(called, make('div', 'tw-chat-tools', invite, leave), mode, people), question, knocks, connection,
             make('div', 'tw-chat-conversation', log, latest), notice, form);
         return {
-            name: 'in',
+            name: 'in', chat,
             update({phase, members, knocks: asking, messages, pending, self, icons: next}: ChatSnapshot) {
                 if (next !== icons) {
                     const before = icons;
@@ -384,22 +500,58 @@ export function mountChatPanel(element: HTMLElement, {chat, locale, page, invite
                 clearInterval(following);
                 resize.disconnect();
                 element.ownerDocument.removeEventListener('visibilitychange', visible);
-                for (const type of keyEvents) root.removeEventListener(type, stop);
             }
         };
     }
 
+    // The editor's shortcuts, such as deleting the selected block, are not for what is typed here.
+    for (const type of keyEvents) root.addEventListener(type, stop);
+
+    // Redrawn only when it says something else, so that a button keeps the focus.
+    let told = '';
+    const drawBar = () => {
+        const list = rooms.list().map(chat => ({chat, state: chat.snapshot()}));
+        bar.hidden = !list.length;
+        const content = JSON.stringify(list.map(({chat, state}) => [titleOf(state), state.unread, state.knocks.length, state.phase === 'out', chat === rooms.selected]));
+        if (content === told) return;
+        const focused = [...bar.children].indexOf(root.ownerDocument.activeElement!);
+        told = content;
+        bar.replaceChildren(...list.map(({chat, state: {unread, knocks, phase, ...state}}) => {
+            const news = [unread && (ja ? `未読${unread}件` : `${unread} unread`),
+                knocks.length && (ja ? `参加の申し込み${knocks.length}件` : `${knocks.length} asking to join`)].filter(Boolean).join(ja ? '、' : ', ');
+            const node = button(titleOf({...state, unread, knocks, phase}), () => rooms.select(chat));
+            if (chat === rooms.selected) node.setAttribute('aria-current', 'true');
+            const count = unread + knocks.length;
+            if (count || phase === 'out') {
+                const mark = make('span', 'tw-chat-count', count ? String(count) : '!');
+                node.append(mark);
+                if (news) node.setAttribute('aria-label', `${node.firstChild!.textContent}${ja ? `（${news}）` : ` (${news})`}`);
+            }
+            return node;
+        }), button(say('addRoom'), () => rooms.select(undefined)));
+        if (!rooms.selected) bar.lastElementChild!.setAttribute('aria-current', 'true');
+        if (focused >= 0) (bar.children[Math.min(focused, bar.children.length - 1)] as HTMLElement).focus();
+    };
     const render = () => {
-        const state = chat.snapshot();
-        const name = state.phase === 'reconnecting' ? 'in' : state.phase;
-        if (screen?.name !== name) {
+        const chat = rooms.selected, state = chat?.snapshot();
+        if (chat && state?.phase === 'out') {
+            ended = state;
+            // Reports the change, which draws the entrance with the reason.
+            return rooms.drop(chat);
+        }
+        const name = !state ? 'out' : state.phase === 'reconnecting' ? 'in' : state.phase;
+        if (name === 'in' && invited && state!.room === readInvitation(invited).room) invited = undefined;
+        if (screen?.name !== name || screen.chat !== chat) {
             screen?.dispose?.();
-            screen = name === 'in' ? conversation() : name === 'out' ? entrance(state) : pause(name);
+            screen = !chat || name === 'out' ? entrance() : name === 'in' ? conversation(chat) : pause(chat, name);
+            if (chat) ended = undefined;
         }
         // Showing the messages marks them as read, which reports a change while this one is drawn.
-        screen!.update(chat.snapshot());
+        if (chat) screen!.update(chat.snapshot());
+        drawBar();
     };
-    const unsubscribe = chat.subscribe(render);
+    if (invited && rooms.list().some(chat => chat.snapshot().room === readInvitation(invited!).room)) invited = undefined;
+    const unsubscribe = rooms.subscribe(render);
     render();
     return {
         dispose() {
@@ -410,6 +562,7 @@ export function mountChatPanel(element: HTMLElement, {chat, locale, page, invite
     };
 }
 
+const drafts = new WeakMap<Chat, {text: string; place?: Place}>();
 const keyEvents = ['keydown', 'keyup', 'keypress'] as const;
 /** Keeps plain keys from the editor. Combinations such as Ctrl+S still save the project. */
 function stop(event: KeyboardEvent) {if (!event.ctrlKey && !event.metaKey) event.stopPropagation();}

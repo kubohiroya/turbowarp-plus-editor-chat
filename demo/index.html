@@ -5,7 +5,7 @@
 <style>body{margin:0;display:grid;grid-template-columns:1fr 380px;height:100vh;font-family:system-ui,sans-serif}#code{padding:16px}#code button{display:block;margin:8px 0;padding:8px 14px;font:inherit}#code button[aria-pressed=true]{outline:3px solid #ff8c1a}main{display:flex;min-height:0;min-width:0}</style>
 <div id="code"><h1>作品（模擬）</h1><div id="sprites"></div><hr><div id="blocks"></div></div><main></main>
 <script type="module">
-import {Chat, createPlaces, invitedRoom, mountChatPanel, Profile} from '/dist/index.js';
+import {createPlaces, invitedRoom, mountChatPanel, Profile, Rooms} from '/dist/index.js';
 // A stand-in for the editor: two sprites and a stage whose blocks can be selected.
 const scripts = {'ネコ': {walk: '10 歩動かす', turn: '15 度回す'}, 'ボール': {hop: 'y座標を 10 ずつ変える'}, 'ステージ': {}};
 const targets = Object.entries(scripts).map(([name, blocks], index) => ({id: `t${index}`, isStage: name === 'ステージ', isOriginal: true, getName: () => name,
@@ -23,7 +23,9 @@ const places = createPlaces({project: {targets}, editingTargetId: () => editing.
     workspace: () => ({centerOnBlock() {}, getBlockById: id => scripts[editing.getName()][id] ?
         {id, toString: () => scripts[editing.getName()][id], select: () => {selected = id; draw();}} : null})});
 window.profile = new Profile(localStorage);
-window.chat = new Chat({profile, relay: `ws://${location.hostname}:__RELAY_PORT__`, storage: localStorage, retryDelays: [200]});
-window.panel = mountChatPanel(document.querySelector('main'), {chat, locale: new URLSearchParams(location.search).get('lang') || 'ja',
+window.rooms = new Rooms({profile, relay: `ws://${location.hostname}:__RELAY_PORT__`, storage: localStorage, retryDelays: [200]});
+// The room on show, or the last one.
+Object.defineProperty(window, 'chat', {get: () => window.rooms.selected ?? window.rooms.list().at(-1)});
+window.panel = mountChatPanel(document.querySelector('main'), {rooms, locale: new URLSearchParams(location.search).get('lang') || 'ja',
     page: location.href.split('#')[0], invited: invitedRoom(location.href), places, profile});
 </script></html>

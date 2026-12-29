@@ -4,7 +4,7 @@
  * Durable Object in worker.ts gives it storage and connections. Members are equals: any of them can let others in,
  * and the room and its messages are erased when the last one leaves or after a week without activity.
  */
-import {limits, randomId, readToRelay, type FromRelay, type Icon, type Member, type Message, type RefusalCode, type ToRelay} from '../protocol.js';
+import {limits, permits, randomId, readToRelay, type EncryptionPolicy, type FromRelay, type Icon, type Member, type Message, type RefusalCode, type ToRelay} from '../protocol.js';
 
 export const retention = 7 * 24 * 60 * 60 * 1000;
 const burst = 10;
@@ -27,7 +27,7 @@ export interface RoomStore {
     setAlarm(at: number): Promise<void>;
 }
 type StoredMember = Member & {tokenHash: string};
-type RoomRecord = {members: StoredMember[]; seq: number; joined: number; touched: number};
+type RoomRecord = {encrypted?: boolean; title?: string; members: StoredMember[]; seq: number; joined: number; touched: number};
 
 const messageKey = (seq: number) => `message:${String(seq).padStart(12, '0')}`;
 
@@ -47,7 +47,9 @@ export class ChatRoom {
     private queue: Promise<unknown> = Promise.resolve();
     private readonly allowance = new WeakMap<Peer, {left: number; at: number}>();
 
-    constructor(private readonly store: RoomStore, private readonly peers: () => Iterable<Peer>, private readonly now = Date.now) {}
+    constructor(private readonly store: RoomStore, private readonly peers: () => Iterable<Peer>, private readonly now = Date.now,
+        /** What new rooms may be. A room keeps what it was made as, also when the operator changes this. */
+        private readonly policy: EncryptionPolicy = 'optional') {}
 
     receive(peer: Peer, raw: unknown) {
         return this.inOrder(async () => {
@@ -104,13 +106,15 @@ export class ChatRoom {
         await this.answer(message.id, message.type === 'admit');
     }
 
-    private async hello(peer: Peer, {name, create, member, after}: Extract<ToRelay, {type: 'hello'}>) {
+    private async hello(peer: Peer, {name, create, encrypted = false, title, member, after}: Extract<ToRelay, {type: 'hello'}>) {
         if (create) {
             if (this.record) return this.refuse(peer, 'room-exists');
-            this.record = {members: [], seq: 0, joined: 0, touched: this.now()};
+            if (!permits(this.policy, encrypted)) return this.refuse(peer, 'mode-not-allowed');
+            this.record = {encrypted, title, members: [], seq: 0, joined: 0, touched: this.now()};
             return this.join(peer, name);
         }
         if (!this.record) return this.refuse(peer, 'room-not-found');
+        if (encrypted !== Boolean(this.record.encrypted)) return this.refuse(peer, 'wrong-mode');
         if (member) {
             const known = this.record.members.find(item => item.id === member.id);
             if (!known || known.tokenHash !== await hash(member.token)) return this.refuse(peer, 'not-member');
@@ -147,14 +151,16 @@ export class ChatRoom {
         this.tellKnocks();
     }
 
-    private async say(peer: Peer, id: string, {id: messageId, text, place}: Extract<ToRelay, {type: 'say'}>) {
+    private async say(peer: Peer, id: string, {id: messageId, text, place, sealed}: Extract<ToRelay, {type: 'say'}>) {
         const room = this.record!, sender = room.members.find(item => item.id === id)!;
+        // Nothing readable is kept of an encrypted room, not even by the mistake of an editor.
+        if (Boolean(sealed) !== Boolean(room.encrypted)) return this.refuse(peer, 'bad-message');
         const repeated = this.messages.find(item => item.id === messageId && item.from.id === id);
         // The answer to the first sending was lost.
         if (repeated) return this.send(peer, {type: 'said', message: repeated});
         if (!this.allow(peer)) return this.send(peer, {type: 'rejected', id: messageId});
         const message: Message = {seq: ++room.seq, id: messageId, from: {id, name: sender.name, color: sender.color},
-            at: this.now(), text, ...place && {place}};
+            at: this.now(), text, ...place && {place}, ...sealed && {sealed}};
         this.messages.push(message);
         await this.store.put(messageKey(message.seq), message);
         while (this.messages.length > limits.messages) await this.store.delete(messageKey(this.messages.shift()!.seq));
@@ -232,7 +238,7 @@ export class ChatRoom {
     }
 
     private welcome(peer: Peer, after = 0, token?: string) {
-        this.send(peer, {type: 'welcome', self: (peer.state as {member: string}).member, ...token && {token},
+        this.send(peer, {type: 'welcome', self: (peer.state as {member: string}).member, ...token && {token}, encrypted: Boolean(this.record!.encrypted), title: this.record!.title,
             members: this.presence(), knocks: this.knocks(), messages: this.messages.filter(item => item.seq > after),
             icons: Object.fromEntries(this.icons)});
     }
