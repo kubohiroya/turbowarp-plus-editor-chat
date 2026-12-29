@@ -8,11 +8,12 @@ const own = new URL('../', import.meta.url);
 const model = new URL('../node_modules/@kubohiroya/turbowarp-plus-editor-project-model/', import.meta.url);
 
 /** The real relay on a local workerd. */
-export async function startRelay(origin, port = 0, encryption = undefined) {
+export async function startRelay(origin, port = 0, encryption = undefined, connections = undefined) {
     const relay = new Miniflare(convertV4MiniflareOptions({host: '127.0.0.1', port, modulesRoot: fileURLToPath(new URL('dist/', own)),
         // Named one by one, the entry first.
-        modules: ['relay/worker.js', 'relay/room.js', 'protocol.js'].map(path => ({type: 'ESModule', path: fileURLToPath(new URL(`dist/${path}`, own))})),
+        modules: ['relay/worker.js', 'relay/place.js', 'relay/room.js', 'protocol.js'].map(path => ({type: 'ESModule', path: fileURLToPath(new URL(`dist/${path}`, own))})),
         compatibilityDate: '2026-12-01', bindings: {ALLOWED_ORIGINS: origin, ...encryption && {ENCRYPTION: encryption}},
+        ...connections && {ratelimits: {CONNECTIONS: {namespace_id: '1', simple: {limit: connections, period: 60}}}},
         durableObjects: {CHAT_ROOMS: {className: 'ChatRoomObject', useSQLite: true}}}));
     return {relay, port: Number((await relay.ready).port)};
 }

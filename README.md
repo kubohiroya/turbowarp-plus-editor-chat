@@ -72,7 +72,11 @@ npm ci && npm run build
 npx wrangler deploy
 ```
 
-A connection may send 10 messages at once and then one per second. A room holds 20 members, and a message 2000 characters. The number of rooms is not limited, so set up Cloudflare Rate Limiting for a public relay.
+A connection may send 10 messages at once and then one per second. A room holds 20 members, and a message 2000 characters.
+
+`CONNECTIONS` in `wrangler.toml` limits the connections from one place on the network to 300 per minute. This leaves room for a class, which often shares one address and connects to each of its rooms again after a reload. Above the limit a connection fails; it works again after a while. Cloudflare counts approximately and separately in each of its locations, so this does not stop rooms being made from many places. The total number of rooms is not limited.
+
+The IP address is only used for counting. The relay does not store it.
 
 ## Trying and testing
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 /** The relay on Cloudflare Workers: one Durable Object per room, asleep while nobody says anything. */
 import {policies, roomPattern, type EncryptionPolicy} from '../protocol.js';
+import {placeOf} from './place.js';
 import {ChatRoom, type Peer, type PeerState, type RoomStore} from './room.js';
 
 // The few runtime types used here; the package's own code is typed against the DOM.
@@ -21,6 +22,8 @@ export interface ChatRelayEnv {
     ALLOWED_ORIGINS: string;
     /** One of `policies`; without it, encryption is recommended. */
     ENCRYPTION?: string;
+    /** Limits the connections from one place, when the operator set it up. */
+    CONNECTIONS?: {limit(options: {key: string}): Promise<{success: boolean}>};
     CHAT_ROOMS: {idFromName(name: string): unknown; get(id: unknown): {fetch(request: Request): Promise<Response>}};
 }
 
@@ -85,6 +88,10 @@ export default {
             return Response.json({encryption}, {headers: {'access-control-allow-origin': origin, 'vary': 'Origin', 'cache-control': 'no-store'}});
         }
         if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return new Response('Upgrade required', {status: 426});
+        // Without an address, as in a local relay, all share one allowance.
+        if (env.CONNECTIONS && !(await env.CONNECTIONS.limit({key: placeOf(request.headers.get('CF-Connecting-IP') ?? '')})).success) {
+            return new Response('Too many connections', {status: 429});
+        }
         return env.CHAT_ROOMS.get(env.CHAT_ROOMS.idFromName(room)).fetch(request);
     }
 };

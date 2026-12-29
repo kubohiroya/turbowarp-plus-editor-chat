@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import {after, before, test} from 'node:test';
 import {Chat} from '../dist/index.js';
+import {placeOf} from '../dist/relay/place.js';
 import {limits} from '../dist/protocol.js';
 import {startRelay} from '../demo/server.js';
 
@@ -169,4 +170,29 @@ test('the policy is told to the editor, and a misspelled one permits nothing', a
     t.after(() => wrong.relay.dispose());
     const status = await wrong.relay.dispatchFetch(`http://relay/v1/rooms/${'A'.repeat(22)}`, {headers: {Origin: origin, Upgrade: 'websocket'}}).then(response => response.status, () => 500);
     assert.equal(status, 500);
+});
+
+test('one place on the network cannot connect without end, and others are not held up by it', async t => {
+    const {relay: limited} = await startRelay(origin, 0, undefined, 3);
+    t.after(() => limited.dispose());
+    const connect = (address, headers = {Upgrade: 'websocket'}) => limited.dispatchFetch(`http://relay/v1/rooms/${'A'.repeat(22)}`, {headers: {Origin: origin, 'CF-Connecting-IP': address, ...headers}})
+        .then(response => {response.webSocket?.accept(); response.webSocket?.close(); return response.status;});
+    const all = [];
+    for (let i = 0; i < 5; i++) all.push(await connect('192.0.2.1'));
+    assert.deepEqual(all, [101, 101, 101, 429, 429]);
+    assert.equal(await connect('192.0.2.2'), 101);
+    // Another address of the same home, then another home.
+    for (let i = 1; i < 4; i++) assert.equal(await connect(`2001:db8:0:1::${i}`), 101);
+    assert.equal(await connect('2001:db8:0:1:ffff::1'), 429);
+    assert.equal(await connect('2001:db8:0:2::1'), 101);
+    // What is not a connection does not count.
+    assert.equal(await connect('192.0.2.3', {}), 426);
+});
+
+test('addresses of one IPv6 network are one place, however they are written', () => {
+    assert.equal(placeOf('192.0.2.1'), '192.0.2.1');
+    assert.equal(placeOf('2001:db8::1'), '2001:db8:0:0');
+    assert.equal(placeOf('2001:0DB8:0000:0000:1:2:3:4'), '2001:db8:0:0');
+    assert.equal(placeOf('::1'), '0:0:0:0');
+    assert.equal(placeOf('2001:db8:1:2::'), '2001:db8:1:2');
 });

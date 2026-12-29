@@ -1,6 +1,6 @@
 {
   "name": "@kubohiroya/turbowarp-plus-editor-chat",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Chat for remote collaborators in TurboWarp Plus Editor, with links to places in the project",
   "type": "module",
   "license": "MPL-2.0",
