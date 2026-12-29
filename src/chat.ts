@@ -3,7 +3,8 @@
  * The connection to one room and what is known of it. It belongs to the page, not to a panel, so the conversation
  * goes on while the panel is closed or moves to another window.
  */
-import {cleanName, limits, randomId, roomPattern, type FromRelay, type Knock, type Message, type Place, type Presence,
+import type {Profile} from './profile.js';
+import {cleanName, limits, randomId, readIcon, roomPattern, type FromRelay, type Icon, type Knock, type Message, type Place, type Presence,
     type RefusalCode, type ToRelay} from './protocol.js';
 
 export type Phase = 'out' | 'connecting' | 'waiting' | 'in' | 'reconnecting';
@@ -14,6 +15,8 @@ export interface ChatSnapshot {
     self?: string;
     members: readonly Presence[];
     knocks: readonly Knock[];
+    /** By member id; members without one show the first letter of the name. */
+    icons: Readonly<Record<string, Icon>>;
     messages: readonly Message[];
     /** Said here, and not yet confirmed by the relay. */
     pending: readonly Pending[];
@@ -29,6 +32,8 @@ export interface ChatOptions {
     relay: string;
     /** Where the membership is kept, so that a reload can go back to the room. */
     storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+    /** Whose icon the members see. */
+    profile?: Pick<Profile, 'icon' | 'subscribe'>;
     connect?(url: string): WebSocket;
     /** Milliseconds before each new attempt after the connection is lost; the last one repeats. */
     retryDelays?: readonly number[];
@@ -41,7 +46,9 @@ const storageKey = 'tw-plus-chat-membership-v1';
 
 export class Chat {
     private readonly listeners = new Set<() => void>();
-    private state: ChatSnapshot = {phase: 'out', members: [], knocks: [], messages: [], pending: [], unread: 0};
+    private state: ChatSnapshot = {phase: 'out', members: [], knocks: [], icons: {}, messages: [], pending: [], unread: 0};
+    private takesIcons = false;
+    private readonly stopProfile: (() => void) | undefined;
     private membership: Membership | undefined;
     private name = '';
     private socket: WebSocket | undefined;
@@ -53,6 +60,7 @@ export class Chat {
     constructor(private readonly options: ChatOptions) {
         this.membership = this.load();
         this.state = {...this.state, saved: this.saved()};
+        this.stopProfile = options.profile?.subscribe(() => this.showIcon());
     }
 
     snapshot(): ChatSnapshot {return this.state;}
@@ -109,6 +117,7 @@ export class Chat {
 
     /** Closes the connection and keeps the membership. */
     dispose() {
+        this.stopProfile?.();
         this.end();
         this.listeners.clear();
     }
@@ -124,7 +133,7 @@ export class Chat {
 
     private start(room: string, create: boolean) {
         this.attempts = 0;
-        this.state = {phase: 'connecting', room, members: [], knocks: [], messages: [], pending: [], unread: 0};
+        this.state = {phase: 'connecting', room, members: [], knocks: [], icons: {}, messages: [], pending: [], unread: 0};
         this.open(room, create);
         this.emit();
     }
@@ -173,7 +182,7 @@ export class Chat {
 
     private end(refusal?: ChatSnapshot['refusal']) {
         this.disconnect();
-        this.state = {phase: 'out', members: [], knocks: [], messages: [], pending: [], unread: 0, refusal, saved: this.saved()};
+        this.state = {phase: 'out', members: [], knocks: [], icons: {}, messages: [], pending: [], unread: 0, refusal, saved: this.saved()};
         this.emit();
     }
 
@@ -189,13 +198,20 @@ export class Chat {
             const news = state.phase === 'reconnecting' ? message.messages.filter(item => item.from.id !== message.self).length : 0;
             const confirmed = new Set(message.messages.map(item => item.id));
             const pending = state.pending.filter(item => !confirmed.has(item.id));
-            this.update({phase: 'in', self: message.self, members: message.members, knocks: message.knocks,
+            this.takesIcons = Boolean(message.icons);
+            this.update({phase: 'in', self: message.self, icons: message.icons ?? {}, members: message.members, knocks: message.knocks,
                 messages: [...state.messages, ...message.messages], pending, unread: state.unread + news});
             for (const item of pending) if (!item.rejected) this.sendPending(item);
+            this.showIcon();
             return;
         }
         case 'members':
-            return this.update({members: message.members});
+            return this.update({members: message.members, icons: Object.fromEntries(
+                Object.entries(state.icons).filter(([id]) => message.members.some(member => member.id === id)))});
+        case 'icon': {
+            const {[message.id]: _, ...icons} = state.icons;
+            return this.update({icons: message.icon ? {...icons, [message.id]: message.icon} : icons});
+        }
         case 'knocks':
             return this.update({knocks: message.knocks});
         case 'said': {
@@ -215,6 +231,14 @@ export class Chat {
             this.forget();
             return this.end();
         }
+    }
+
+    /** Tells the room this person's icon when it shows another one. */
+    private showIcon() {
+        const {phase, self, icons} = this.state, {profile} = this.options;
+        if (!profile || !this.takesIcons || phase !== 'in') return;
+        const icon = profile.icon();
+        if (JSON.stringify(icon) !== JSON.stringify(readIcon(icons[self!]) ?? null)) this.send({type: 'icon', icon});
     }
 
     private send(message: ToRelay) {this.socket?.send(JSON.stringify(message));}

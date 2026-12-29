@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {ChatRoom, retention} from '../dist/relay/room.js';
-import {limits} from '../dist/protocol.js';
+import {limits, readIcon} from '../dist/protocol.js';
 
 function memory() {
     const data = new Map(), store = {
@@ -184,4 +184,25 @@ test('frames that are not valid end the connection', async () => {
         await peer.say({type: 'hello', name, create: true});
         assert.equal(peer.last('refused').code, 'bad-message');
     }
+});
+
+test('icons reach the members, survive a sleeping relay and go with their owner', async () => {
+    const world = setup(), host = await world.create(), guest = await world.enter(host, 'そら');
+    const id = guest.last('welcome').self, image = 'data:image/png;base64,iVBORw0KGgo=';
+    assert.deepEqual(guest.last('welcome').icons, {});
+    await guest.say({type: 'icon', icon: {github: 7, login: 'secret'}});
+    assert.deepEqual(host.last('icon'), {type: 'icon', id, icon: {github: 7}});
+    await guest.say({type: 'icon', icon: {image}});
+    world.sleep();
+    const late = await world.enter(host, 'うみ');
+    assert.deepEqual(late.last('welcome').icons, {[id]: {image}});
+    await guest.say(text('1'));
+    assert.doesNotMatch(JSON.stringify(host.last('said')), /base64/);
+    await guest.say({type: 'leave'});
+    assert.doesNotMatch(JSON.stringify([...world.store.data]), /base64/);
+});
+
+test('an icon is a GitHub id or a small picture, never another address', () => {
+    for (const icon of [{github: '7'}, {github: -1}, {github: 1.5}, {image: 'https://example.com/a.png'}, {image: 'data:image/svg+xml;base64,PHN2Zz4='},
+        {image: `data:image/png;base64,${'A'.repeat(limits.icon)}`}, {}, undefined]) assert.equal(readIcon(icon), undefined);
 });

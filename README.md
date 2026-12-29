@@ -15,22 +15,34 @@ The project itself is not shared or synchronized: everyone edits their own copy,
 
 Members are equals; the person who created the room has no special rights. Names are what people typed, and are not verified.
 
+### Name and icon
+
+"Set name and icon" chooses the name to use next and the icon others see. Because schoolchildren use it, it first explains what not to show to others.
+
+- **GitHub icon** (default): used only while signed in to GitHub in the editor; otherwise it is the first letter of the name. Others receive only the numeric GitHub user id, which can still lead them to the account.
+- **First letter of the name**
+- **A picture you choose**: reduced to 96×96 first, which also drops data such as where a photo was taken.
+
+A new icon reaches the others at once. A new name applies the next time you enter a room.
+
 ## What is stored
 
-- **Relay**: members' names, the latest 500 messages, and hashes of the membership tokens. All are erased when the last member leaves, or after 7 days without use. Messages are not end-to-end encrypted, so the relay's operator can read them.
-- **Browser**: the membership token for returning to the room, in `localStorage` until you leave. On a shared computer, press "Leave" when you finish.
+- **Relay**: members' names and icons (an icon is erased when its member leaves), the latest 500 messages, and hashes of the membership tokens. All are erased when the last member leaves, or after 7 days without use. Messages are not end-to-end encrypted, so the relay's operator can read them.
+- **Browser**: the membership token for returning to the room, in `localStorage` until you leave. The name and icon you set stay after that. On a shared computer, press "Leave" when you finish.
 
 The room id is in the part of the link after `#`, which is not sent to the server that hosts the editor.
 
 ## Embedding
 
 ```js
-import {Chat, createPlaces, invitedRoom, mountChatPanel} from '@kubohiroya/turbowarp-plus-editor-chat';
+import {Chat, createPlaces, invitedRoom, mountChatPanel, Profile} from '@kubohiroya/turbowarp-plus-editor-chat';
 import '@kubohiroya/turbowarp-plus-editor-chat/styles.css';
 
-const chat = new Chat({relay: 'wss://…workers.dev', storage: localStorage});
+const profile = new Profile(localStorage);
+profile.setAccount(githubUserId); // undefined while signed out
+const chat = new Chat({relay: 'wss://…workers.dev', storage: localStorage, profile});
 const places = createPlaces({project: vm.runtime, editingTargetId, openTarget, workspace, selectedBlock});
-const panel = mountChatPanel(element, {chat, locale, page, invited: invitedRoom(location.href), places});
+const panel = mountChatPanel(element, {chat, locale, page, invited: invitedRoom(location.href), places, profile});
 ```
 
 Create one `Chat` per page. It stays connected while the panel is closed, and `chat.snapshot().unread` counts what was missed.

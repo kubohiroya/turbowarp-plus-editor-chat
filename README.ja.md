@@ -15,22 +15,34 @@
 
 参加者は対等で、部屋を作った人に特別な権限はありません。名前は本人が書いたもので、本人確認はしていません。
 
+### 名前とアイコン
+
+「名前とアイコンを設定」で、次に使う名前と、相手に見えるアイコンを決めます。小学生が使うことを考え、名前や写真を公開するときの注意を設定欄の上に示します。
+
+- **GitHubのアイコン**（標準）　エディターで GitHub にログインしている間だけ使います。していなければ名前の1文字目です。相手に送るのは GitHub の利用者番号だけですが、アカウントを調べる手がかりになります。
+- **名前の1文字目**
+- **自分で選んだ画像**　96×96 に縮めてから使います。撮影場所などの付加情報は残りません。
+
+アイコンの変更はすぐに相手へ届きます。名前は、次に部屋へ入るときから変わります。
+
 ## 保存されるもの
 
-- **中継サーバー**　参加者の名前、直近500件のメッセージ、参加の証のハッシュ値。最後の1人が退出したとき、または7日間使わなかったときに消します。端から端までの暗号化はしていないため、中継サーバーの管理者は会話を読めます。
-- **ブラウザー**　部屋に戻るための参加の証を `localStorage` に保存し、退出すると消します。共用のパソコンでは、使い終わったら「退出」を押してください。
+- **中継サーバー**　参加者の名前とアイコン（退出すると消します）、直近500件のメッセージ、参加の証のハッシュ値。最後の1人が退出したとき、または7日間使わなかったときに消します。端から端までの暗号化はしていないため、中継サーバーの管理者は会話を読めます。
+- **ブラウザー**　部屋に戻るための参加の証を `localStorage` に保存し、退出すると消します。設定した名前とアイコンは、退出しても残ります。共用のパソコンでは、使い終わったら「退出」を押してください。
 
 部屋の番号は招待リンクの `#` より後ろに入り、エディターを配信するサーバーには送られません。
 
 ## 組み込み
 
 ```js
-import {Chat, createPlaces, invitedRoom, mountChatPanel} from '@kubohiroya/turbowarp-plus-editor-chat';
+import {Chat, createPlaces, invitedRoom, mountChatPanel, Profile} from '@kubohiroya/turbowarp-plus-editor-chat';
 import '@kubohiroya/turbowarp-plus-editor-chat/styles.css';
 
-const chat = new Chat({relay: 'wss://…workers.dev', storage: localStorage});
+const profile = new Profile(localStorage);
+profile.setAccount(githubUserId); // ログインしていなければ undefined
+const chat = new Chat({relay: 'wss://…workers.dev', storage: localStorage, profile});
 const places = createPlaces({project: vm.runtime, editingTargetId, openTarget, workspace, selectedBlock});
-const panel = mountChatPanel(element, {chat, locale, page, invited: invitedRoom(location.href), places});
+const panel = mountChatPanel(element, {chat, locale, page, invited: invitedRoom(location.href), places, profile});
 ```
 
 `Chat` はページに1つ作ります。パネルを閉じても接続は続き、`chat.snapshot().unread` で未読の数がわかります。文言・画面・状態はこのパッケージが持ち、Plus Editor は版の固定と結線だけを担当します。
