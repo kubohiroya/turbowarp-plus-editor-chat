@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 /** The relay on Cloudflare Workers: one Durable Object per room, asleep while nobody says anything. */
-import {roomPattern} from '../protocol.js';
+import {policies, roomPattern, type EncryptionPolicy} from '../protocol.js';
 import {ChatRoom, type Peer, type PeerState, type RoomStore} from './room.js';
 
 // The few runtime types used here; the package's own code is typed against the DOM.
@@ -19,15 +19,24 @@ declare const WebSocketRequestResponsePair: new (request: string, response: stri
 
 export interface ChatRelayEnv {
     ALLOWED_ORIGINS: string;
+    /** One of `policies`; without it, encryption is recommended. */
+    ENCRYPTION?: string;
     CHAT_ROOMS: {idFromName(name: string): unknown; get(id: unknown): {fetch(request: Request): Promise<Response>}};
+}
+
+/** A setting that is misspelled must not quietly permit what the operator meant to forbid. */
+function policyOf({ENCRYPTION = 'recommended'}: Pick<ChatRelayEnv, 'ENCRYPTION'>): EncryptionPolicy {
+    const policy = policies.find(item => item === ENCRYPTION.trim());
+    if (!policy) throw new Error(`ENCRYPTION must be one of ${policies.join(', ')}`);
+    return policy;
 }
 
 export class ChatRoomObject {
     private readonly peers = new WeakMap<RelaySocket, Peer>();
     private readonly room: ChatRoom;
 
-    constructor(private readonly state: ObjectState) {
-        this.room = new ChatRoom(state.storage, () => state.getWebSockets().map(socket => this.peer(socket)));
+    constructor(private readonly state: ObjectState, env: ChatRelayEnv) {
+        this.room = new ChatRoom(state.storage, () => state.getWebSockets().map(socket => this.peer(socket)), undefined, policyOf(env));
         // Answered without waking the room.
         state.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
     }
@@ -65,10 +74,16 @@ export class ChatRoomObject {
 
 export default {
     async fetch(request: Request, env: ChatRelayEnv): Promise<Response> {
-        const room = /^\/v1\/rooms\/([^/]+)$/.exec(new URL(request.url).pathname)?.[1];
-        if (!room || !roomPattern.test(room)) return new Response('Not found', {status: 404});
+        const path = new URL(request.url).pathname;
+        const room = /^\/v1\/rooms\/([^/]+)$/.exec(path)?.[1];
+        if (path !== '/v1/policy' && !(room && roomPattern.test(room))) return new Response('Not found', {status: 404});
         const origins = env.ALLOWED_ORIGINS.split(',').map(origin => origin.trim());
-        if (!origins.includes(request.headers.get('Origin') ?? '')) return new Response('Forbidden', {status: 403});
+        const origin = request.headers.get('Origin') ?? '';
+        if (!origins.includes(origin)) return new Response('Forbidden', {status: 403});
+        const encryption = policyOf(env);
+        if (!room) {
+            return Response.json({encryption}, {headers: {'access-control-allow-origin': origin, 'vary': 'Origin', 'cache-control': 'no-store'}});
+        }
         if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return new Response('Upgrade required', {status: 426});
         return env.CHAT_ROOMS.get(env.CHAT_ROOMS.idFromName(room)).fetch(request);
     }

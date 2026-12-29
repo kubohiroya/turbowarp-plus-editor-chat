@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 /** What the editor and the relay say to each other: JSON text frames over one WebSocket per tab. */
 
-export const limits = {name: 20, text: 2000, label: 120, id: 200, members: 20, waiting: 10, messages: 500, icon: 8000, frame: 16384} as const;
+export const limits = {name: 20, title: 30, rooms: 10, sealedTitle: 800, text: 2000, label: 120, id: 200, members: 20, waiting: 10, messages: 500, icon: 8000, sealed: 15000, frame: 16384} as const;
+
+/**
+ * What the operator of a relay lets the maker of a room choose. The first two and the last two name one way, as a
+ * suggestion or as the only one.
+ */
+export const policies = ['required', 'recommended', 'optional', 'plain-recommended', 'plain-required'] as const;
+export type EncryptionPolicy = typeof policies[number];
+export const permits = (policy: EncryptionPolicy, encrypted: boolean) => policy !== (encrypted ? 'plain-required' : 'required');
 
 /** A sprite, or a block in it. `target` is the sprite's name, or `_stage_`, as in `focus_target`. */
 export interface Place {
@@ -21,23 +29,31 @@ export interface Message {
     from: Member;
     /** The relay's time, in milliseconds. */
     at: number;
+    /** Empty in an encrypted room, where `sealed` holds it and the place. */
     text: string;
     place?: Place;
+    sealed?: string;
+    /** Set by the reader: this message could not be opened. */
+    unreadable?: true;
 }
 export interface Knock {id: string; name: string}
 
 export type ToRelay =
-    | {type: 'hello'; name: string; create?: boolean; member?: {id: string; token: string}; after?: number}
-    | {type: 'say'; id: string; text: string; place?: Place}
+    | {type: 'hello'; name: string; create?: boolean; encrypted?: boolean; title?: string; member?: {id: string; token: string}; after?: number}
+    | {type: 'say'; id: string; text: string; place?: Place; sealed?: string}
     | {type: 'admit' | 'deny'; id: string}
     /** What stands for this member from now on; `null` is the first letter of the name. */
     | {type: 'icon'; icon: Icon | null}
     | {type: 'leave'};
 
-export type RefusalCode = 'room-not-found' | 'room-exists' | 'not-member' | 'room-full' | 'denied' | 'expired' | 'bad-message';
+export type RefusalCode = 'room-not-found' | 'room-exists' | 'not-member' | 'room-full' | 'denied' | 'expired' | 'bad-message' |
+    /** The operator does not permit such rooms. */ 'mode-not-allowed' |
+    /** The invitation is for the other kind of room, as when its key was cut off. */ 'wrong-mode';
 export type FromRelay =
     | {type: 'waiting'}
-    | {type: 'welcome'; self: string; token?: string; members: Presence[]; knocks: Knock[]; messages: Message[];
+    | {type: 'welcome'; self: string; token?: string; encrypted?: boolean;
+        /** What the maker of the room called it; sealed in an encrypted room. */
+        title?: string; members: Presence[]; knocks: Knock[]; messages: Message[];
         /** By member id. A relay from before 0.1.2 has none, and does not accept them. */
         icons?: Record<string, Icon>}
     | {type: 'members'; members: Presence[]}
@@ -55,8 +71,12 @@ export const roomPattern = /^[A-Za-z0-9_-]{22}$/;
 
 export function randomId(bytes = 16) {
     const values = crypto.getRandomValues(new Uint8Array(bytes));
-    return btoa(String.fromCharCode(...values)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+    return toBase64(values);
 }
+export const toBase64 = (values: Uint8Array) =>
+    btoa(Array.from(values, value => String.fromCharCode(value)).join('')).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+export const fromBase64 = (value: string) =>
+    Uint8Array.from(atob(value.replaceAll('-', '+').replaceAll('_', '/')), character => character.charCodeAt(0));
 
 const length = (value: string) => [...value].length;
 const text = (value: unknown, max: number): value is string => typeof value === 'string' && value.trim() !== '' && length(value) <= max;
@@ -70,6 +90,14 @@ function readPlace(value: unknown): Place | undefined | null {
     if (!place || !text(place.target, limits.id) || !text(place.label, limits.label) ||
         (place.block !== undefined && !text(place.block, limits.id))) return null;
     return {target: place.target, label: place.label, ...place.block !== undefined && {block: place.block}};
+}
+
+/** The words and the place of one message, or `undefined` when they are not valid. */
+export function readSaid(value: any): {text: string; place?: Place} | undefined {
+    const place = readPlace(value?.place);
+    // A place can be sent on its own.
+    const said = typeof value?.text === 'string' && length(value.text) <= limits.text ? value.text.trim() : undefined;
+    return place === null || said === undefined || (!said && !place) ? undefined : {text: said, ...place && {place}};
 }
 
 /** Keeps only an icon that is safe to show; pictures that can carry scripts or links, such as SVG, are not. */
@@ -88,19 +116,28 @@ export function readToRelay(raw: unknown): ToRelay | undefined {
     try {value = JSON.parse(raw);} catch {return;}
     switch (value?.type) {
     case 'hello': {
-        const {member, after} = value;
+        const {member, after} = value, encrypted = value.encrypted === true, create = value.create === true;
         const name = typeof value.name === 'string' ? cleanName(value.name) : '';
         if (!text(name, limits.name)) return;
         if (member !== undefined && !(text(member?.id, limits.id) && text(member?.token, limits.id))) return;
         if (after !== undefined && !Number.isSafeInteger(after)) return;
-        return {type: 'hello', name, create: value.create === true, member: member && {id: member.id, token: member.token}, after};
+        let title: string | undefined;
+        if (create && value.title !== undefined) {
+            // The shortest sealed text is 28 bytes; a title that anyone can read is none.
+            title = typeof value.title !== 'string' ? '' : !encrypted ? cleanName(value.title) :
+                value.title.length <= limits.sealedTitle && /^[A-Za-z0-9_-]{38,}$/.test(value.title) ? value.title : '';
+            if (!title || (!encrypted && !text(title, limits.title))) return;
+        }
+        return {type: 'hello', name, create, encrypted, title, member: member && {id: member.id, token: member.token}, after};
     }
     case 'say': {
-        const place = readPlace(value.place);
-        // A place can be sent on its own.
-        const said = typeof value.text === 'string' && length(value.text) <= limits.text ? value.text.trim() : undefined;
-        if (place === null || said === undefined || (!said && !place) || !text(value.id, limits.id)) return;
-        return {type: 'say', id: value.id, text: said, ...place && {place}};
+        if (!text(value.id, limits.id)) return;
+        if (value.sealed !== undefined) {
+            return typeof value.sealed === 'string' && /^[A-Za-z0-9_-]+$/.test(value.sealed) && value.sealed.length <= limits.sealed ?
+                {type: 'say', id: value.id, text: '', sealed: value.sealed} : undefined;
+        }
+        const said = readSaid(value);
+        return said && {type: 'say', id: value.id, ...said};
     }
     case 'admit':
     case 'deny':

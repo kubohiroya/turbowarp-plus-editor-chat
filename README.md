@@ -13,6 +13,8 @@ The project itself is not shared or synchronized: everyone edits their own copy,
 3. The button under the message field attaches the selected block, sprite or stage to a message. It names what is selected, such as "Show them the selected block". Pressing it opens the same place in the reader's own copy, or says that the copy does not have it.
 4. You can keep writing while the connection is lost. The messages arrive once, in order, after it returns.
 
+You can be in up to 10 rooms at once. The list at the top switches between them and counts unread messages and requests to join in the others. What you were writing stays with its room. After a reload, one press takes you back to all of them. Whoever makes a room names it, and those let in see the name. The relay's operator cannot read the name of an encrypted room.
+
 Members are equals; the person who created the room has no special rights. Names are what people typed, and are not verified.
 
 ### Name and icon
@@ -27,29 +29,43 @@ A new icon reaches the others at once. A new name applies the next time you ente
 
 ## What is stored
 
-- **Relay**: members' names and icons (an icon is erased when its member leaves), the latest 500 messages, and hashes of the membership tokens. All are erased when the last member leaves, or after 7 days without use. Messages are not end-to-end encrypted, so the relay's operator can read them.
-- **Browser**: the membership token for returning to the room, in `localStorage` until you leave. The name and icon you set stay after that. On a shared computer, press "Leave" when you finish.
+- **Relay**: members' names and icons (an icon is erased when its member leaves), the latest 500 messages, and hashes of the membership tokens. All are erased when the last member leaves, or after 7 days without use. In an encrypted room it cannot read the words or the places in the project. In a room without encryption the relay's operator can read them. The operator sees names, icons and times in both.
+- **Browser**: the membership token for returning to the room, and the key of an encrypted room, in `localStorage` until you leave. The name and icon you set stay after that. On a shared computer, press "Leave" when you finish.
 
-The room id is in the part of the link after `#`, which is not sent to the server that hosts the editor.
+The room id and the key are in the part of the link after `#`, which is not sent to the server that hosts the editor. The key is not sent to the relay either. Whoever has the link has the key, so send it only to your collaborators.
+
+### Encryption
+
+The operator of the relay sets what is permitted with `ENCRYPTION`, and the maker of a room chooses among it. Whoever is invited sees which kind the room is before asking to join. A room keeps the way it was made.
+
+| `ENCRYPTION` | The maker's choice |
+| --- | --- |
+| `required` | Always encrypted |
+| `recommended` (default) | Free; encryption is suggested |
+| `optional` | Free; nothing is suggested, and encryption is preselected |
+| `plain-recommended` | Free; no encryption is suggested |
+| `plain-required` | Never encrypted, for example where a teacher looks after the conversations |
+
+Messages use AES-256-GCM with a key per room. The relay cannot change a message or move it to another member's id. It can withhold messages. It also tells members each other's display names, so encryption does not prevent a false name.
 
 ## Embedding
 
 ```js
-import {Chat, createPlaces, invitedRoom, mountChatPanel, Profile} from '@kubohiroya/turbowarp-plus-editor-chat';
+import {createPlaces, invitedRoom, mountChatPanel, Profile, Rooms} from '@kubohiroya/turbowarp-plus-editor-chat';
 import '@kubohiroya/turbowarp-plus-editor-chat/styles.css';
 
 const profile = new Profile(localStorage);
 profile.setAccount(githubUserId); // undefined while signed out
-const chat = new Chat({relay: 'wss://…workers.dev', storage: localStorage, profile});
+const rooms = new Rooms({relay: 'wss://…workers.dev', storage: localStorage, profile});
 const places = createPlaces({project: vm.runtime, editingTargetId, openTarget, workspace, selectedBlock});
-const panel = mountChatPanel(element, {chat, locale, page, invited: invitedRoom(location.href), places, profile});
+const panel = mountChatPanel(element, {rooms, locale, page, invited: invitedRoom(location.href), places, profile});
 ```
 
 Create one `Chat` per page. It stays connected while the panel is closed, and `chat.snapshot().unread` counts what was missed.
 
 ## The relay
 
-`@kubohiroya/turbowarp-plus-editor-chat/relay` runs on Cloudflare Workers with one Durable Object per room. List the editor's origins in `ALLOWED_ORIGINS` in [wrangler.toml](wrangler.toml), then deploy:
+`@kubohiroya/turbowarp-plus-editor-chat/relay` runs on Cloudflare Workers with one Durable Object per room. List the editor's origins in `ALLOWED_ORIGINS` in [wrangler.toml](wrangler.toml), then deploy. `tw-editor://.` is TurboWarp Plus Desktop:
 
 ```sh
 npm ci && npm run build

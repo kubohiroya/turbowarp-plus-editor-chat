@@ -9,9 +9,11 @@
 ## できること
 
 1. 名前を入れて部屋を作り、招待リンクを送ります。アカウントは要りません。
-2. リンクを開いた人は、名前を入れて参加を申し込みます。部屋にいる誰かが「入れる」を押すまで、会話は読めません。
+2. リンクを開いた人は、名前を入れて参加を申し込みます。部屋にいる誰かが「入れる」を押すまで、会話は読めません。デスクトップ版のように、リンクからエディターが開かない場合は、「招待リンク」の欄に貼り付けて申し込みます。
 3. 入力欄の下のボタンで、選んでいるブロック・スプライト・ステージをメッセージに付けます。ボタンの文字は、選んでいるものに合わせて「選んだブロックを見てもらう」「選んだスプライトを見てもらう」「選んだステージを見てもらう」に変わります。受け取った人が押すと、自分の作品の同じ場所が開きます。作品にない場所なら、そのことを表示します。
 4. 接続が切れても書き続けられます。つながり直すと、書いた順に1回だけ届きます。
+
+同時に10の部屋まで入れます。上の一覧で切り替え、ほかの部屋の未読と参加の申し込みは数で知らせます。書きかけの文は部屋ごとに残ります。読み込み直した後は、1回押すと前にいた部屋すべてに戻れます。部屋の名前は作る人が付け、参加を認められた人に見えます。暗号化した部屋の名前は、中継サーバーの管理者には読めません。
 
 参加者は対等で、部屋を作った人に特別な権限はありません。名前は本人が書いたもので、本人確認はしていません。
 
@@ -27,29 +29,43 @@
 
 ## 保存されるもの
 
-- **中継サーバー**　参加者の名前とアイコン（退出すると消します）、直近500件のメッセージ、参加の証のハッシュ値。最後の1人が退出したとき、または7日間使わなかったときに消します。端から端までの暗号化はしていないため、中継サーバーの管理者は会話を読めます。
-- **ブラウザー**　部屋に戻るための参加の証を `localStorage` に保存し、退出すると消します。設定した名前とアイコンは、退出しても残ります。共用のパソコンでは、使い終わったら「退出」を押してください。
+- **中継サーバー**　参加者の名前とアイコン（退出すると消します）、直近500件のメッセージ、参加の証のハッシュ値。最後の1人が退出したとき、または7日間使わなかったときに消します。暗号化した部屋では、メッセージの本文と作品の場所を読めない形で持ちます。暗号化しない部屋では、中継サーバーの管理者が読めます。名前・アイコン・時刻は、どちらの部屋でも管理者に見えます。
+- **ブラウザー**　部屋に戻るための参加の証と、暗号化した部屋の鍵を `localStorage` に保存し、退出すると消します。設定した名前とアイコンは、退出しても残ります。共用のパソコンでは、使い終わったら「退出」を押してください。
 
-部屋の番号は招待リンクの `#` より後ろに入り、エディターを配信するサーバーには送られません。
+部屋の番号と鍵は招待リンクの `#` より後ろに入り、エディターを配信するサーバーには送られません。鍵は中継サーバーにも送りません。招待リンクを知っている人は鍵も持つので、リンクは仲間だけに送ってください。
+
+### 暗号化
+
+中継サーバーの管理者が `ENCRYPTION` で許す方式を決め、部屋を作る人がその中から選びます。招待された人は、参加を申し込む前に部屋の方式を確かめられます。部屋の方式は、作った後は変わりません。
+
+| `ENCRYPTION` | 部屋を作る人の選択 |
+| --- | --- |
+| `required` | 必ず暗号化する |
+| `recommended`（既定） | 選べる。暗号化をすすめる |
+| `optional` | 選べる。すすめる方式はなく、暗号化を選んだ状態で始まる |
+| `plain-recommended` | 選べる。暗号化しない方をすすめる |
+| `plain-required` | 必ず暗号化しない。先生が会話を見守る場合など |
+
+暗号化には、部屋ごとの鍵で AES-256-GCM を使います。中継サーバーは、メッセージの内容を変えたり、ほかの参加者の番号に付け替えたりできません。ただし、届けないことはできます。参加者の表示名は中継サーバーが伝えるため、暗号化では名前の偽装を防げません。
 
 ## 組み込み
 
 ```js
-import {Chat, createPlaces, invitedRoom, mountChatPanel, Profile} from '@kubohiroya/turbowarp-plus-editor-chat';
+import {createPlaces, invitedRoom, mountChatPanel, Profile, Rooms} from '@kubohiroya/turbowarp-plus-editor-chat';
 import '@kubohiroya/turbowarp-plus-editor-chat/styles.css';
 
 const profile = new Profile(localStorage);
 profile.setAccount(githubUserId); // ログインしていなければ undefined
-const chat = new Chat({relay: 'wss://…workers.dev', storage: localStorage, profile});
+const rooms = new Rooms({relay: 'wss://…workers.dev', storage: localStorage, profile});
 const places = createPlaces({project: vm.runtime, editingTargetId, openTarget, workspace, selectedBlock});
-const panel = mountChatPanel(element, {chat, locale, page, invited: invitedRoom(location.href), places, profile});
+const panel = mountChatPanel(element, {rooms, locale, page, invited: invitedRoom(location.href), places, profile});
 ```
 
 `Chat` はページに1つ作ります。パネルを閉じても接続は続き、`chat.snapshot().unread` で未読の数がわかります。文言・画面・状態はこのパッケージが持ち、Plus Editor は版の固定と結線だけを担当します。
 
 ## 中継サーバー
 
-`@kubohiroya/turbowarp-plus-editor-chat/relay` は Cloudflare Workers で動きます。部屋ごとに Durable Object を1つ使います。[wrangler.toml](wrangler.toml) の `ALLOWED_ORIGINS` に、接続を許すエディターのオリジンを書いてから公開します。
+`@kubohiroya/turbowarp-plus-editor-chat/relay` は Cloudflare Workers で動きます。部屋ごとに Durable Object を1つ使います。[wrangler.toml](wrangler.toml) の `ALLOWED_ORIGINS` に、接続を許すエディターのオリジンを書いてから公開します。`tw-editor://.` は TurboWarp Plus Desktop のオリジンです。
 
 ```sh
 npm ci && npm run build

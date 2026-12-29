@@ -206,3 +206,38 @@ test('an icon is a GitHub id or a small picture, never another address', () => {
     for (const icon of [{github: '7'}, {github: -1}, {github: 1.5}, {image: 'https://example.com/a.png'}, {image: 'data:image/svg+xml;base64,PHN2Zz4='},
         {image: `data:image/png;base64,${'A'.repeat(limits.icon)}`}, {}, undefined]) assert.equal(readIcon(icon), undefined);
 });
+
+test('the operator decides what rooms may be made, and a room stays what it was made as', async () => {
+    const allowed = {required: [true], recommended: [true, false], optional: [true, false], 'plain-recommended': [true, false], 'plain-required': [false]};
+    for (const [policy, ways] of Object.entries(allowed)) for (const encrypted of [true, false]) {
+        const peers = new Set(), got = [], peer = {state: null, send: text => got.push(JSON.parse(text)), close() {}};
+        peers.add(peer);
+        const store = memory();
+        const say = (room, message) => room.receive(peer, JSON.stringify(message));
+        await say(new ChatRoom(store, () => peers, Date.now, policy), {type: 'hello', name: 'a', create: true, encrypted});
+        if (!ways.includes(encrypted)) {
+            assert.deepEqual(got, [{type: 'refused', code: 'mode-not-allowed'}]);
+            assert.equal(store.data.size, 0);
+            continue;
+        }
+        const {self, token} = got[0];
+        assert.equal(got[0].encrypted, encrypted);
+        // The operator now permits only the other way.
+        peer.state = null;
+        await say(new ChatRoom(store, () => peers, Date.now, encrypted ? 'plain-required' : 'required'), {type: 'hello', name: 'a', encrypted, member: {id: self, token}});
+        assert.equal(got.at(-1).type, 'welcome');
+    }
+});
+
+test('an encrypted room takes nothing readable, and the wrong kind of invitation is turned away', async () => {
+    const world = setup(), host = world.connect();
+    await host.say({type: 'hello', name: 'a', create: true, encrypted: true});
+    const guest = world.connect();
+    await guest.say({type: 'hello', name: 'b'});
+    assert.equal(guest.last('refused').code, 'wrong-mode');
+    await host.say({type: 'say', id: '1', text: '', sealed: 'abc'});
+    assert.equal(host.last('said').message.sealed, 'abc');
+    await host.say(text('2', 'ひみつ'));
+    assert.equal(host.last('refused').code, 'bad-message');
+    assert.doesNotMatch(JSON.stringify([...world.store.data]), /ひみつ/);
+});

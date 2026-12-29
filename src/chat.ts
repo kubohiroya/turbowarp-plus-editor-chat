@@ -3,8 +3,10 @@
  * The connection to one room and what is known of it. It belongs to the page, not to a panel, so the conversation
  * goes on while the panel is closed or moves to another window.
  */
+import {Cipher} from './cipher.js';
+import {newInvitation, readInvitation, type Invitation} from './invitation.js';
 import type {Profile} from './profile.js';
-import {cleanName, limits, randomId, readIcon, roomPattern, type FromRelay, type Icon, type Knock, type Message, type Place, type Presence,
+import {cleanName, limits, randomId, readIcon, type FromRelay, type Icon, type Knock, type Message, type Place, type Presence,
     type RefusalCode, type ToRelay} from './protocol.js';
 
 export type Phase = 'out' | 'connecting' | 'waiting' | 'in' | 'reconnecting';
@@ -12,6 +14,10 @@ export interface Pending {id: string; text: string; place?: Place; rejected: boo
 export interface ChatSnapshot {
     phase: Phase;
     room?: string;
+    /** What its maker called the room; known from the first time in it. */
+    title?: string;
+    /** Whether the relay cannot read what is said in this room. */
+    encrypted?: boolean;
     self?: string;
     members: readonly Presence[];
     knocks: readonly Knock[];
@@ -24,14 +30,14 @@ export interface ChatSnapshot {
     unread: number;
     /** Why the last attempt ended. */
     refusal?: RefusalCode | 'unreachable';
-    /** A room this browser is still a member of, to go back to. */
-    saved?: {room: string; name: string};
 }
 export interface ChatOptions {
     /** The relay, such as `wss://chat.example.workers.dev`. */
     relay: string;
-    /** Where the membership is kept, so that a reload can go back to the room. */
-    storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+    /** A room to go back to with `resume`, without asking its members again. */
+    membership?: Membership;
+    /** Told what to keep for `membership`; `undefined` once this person is no longer a member. */
+    onMembership?(membership: Membership | undefined, room: string): void;
     /** Whose icon the members see. */
     profile?: Pick<Profile, 'icon' | 'subscribe'>;
     connect?(url: string): WebSocket;
@@ -40,9 +46,7 @@ export interface ChatOptions {
     /** How often to check a silent connection, in milliseconds. */
     heartbeat?: number;
 }
-type Membership = {room: string; name: string; id: string; token: string};
-
-const storageKey = 'tw-plus-chat-membership-v1';
+export type Membership = {room: string; key?: string; title?: string; name: string; id: string; token: string};
 
 export class Chat {
     private readonly listeners = new Set<() => void>();
@@ -51,6 +55,11 @@ export class Chat {
     private readonly stopProfile: (() => void) | undefined;
     private membership: Membership | undefined;
     private name = '';
+    private cipher: Cipher | undefined;
+    // Sealing and opening take a moment; these keep the order.
+    private inbox: Promise<unknown> = Promise.resolve();
+    private outbox: Promise<unknown> = Promise.resolve();
+    private titled: Promise<string | undefined> | undefined;
     private socket: WebSocket | undefined;
     private attempts = 0;
     private retry: ReturnType<typeof setTimeout> | undefined;
@@ -58,8 +67,7 @@ export class Chat {
     private heard = false;
 
     constructor(private readonly options: ChatOptions) {
-        this.membership = this.load();
-        this.state = {...this.state, saved: this.saved()};
+        this.membership = options.membership;
         this.stopProfile = options.profile?.subscribe(() => this.showIcon());
     }
 
@@ -69,18 +77,25 @@ export class Chat {
         return () => {this.listeners.delete(listener);};
     }
 
-    /** Opens a new room with this person as its first member. */
-    create(name: string) {this.enter(randomId(), name, true);}
-    /** Asks the members of a room to let this person in. */
-    join(room: string, name: string) {
-        if (!roomPattern.test(room)) throw new Error('Not a chat room id');
-        this.enter(room, name, false);
+    /** What the link for others carries: the room, and the key if it is encrypted. */
+    invitation(): Invitation | undefined {
+        const {room} = this.state;
+        return room && (this.cipher ? `${room}.${this.cipher.key}` : room);
     }
+
+    /** Opens a new room with this person as its first member. */
+    create(name: string, {encrypted = true, title}: {encrypted?: boolean; title?: string} = {}) {
+        title = title && cleanName(title);
+        if (title && [...title].length > limits.title) throw new Error('Not a chat room title');
+        this.enter(newInvitation(encrypted), name, true, title);
+    }
+    /** Asks the members of a room to let this person in. */
+    join(invitation: Invitation, name: string) {this.enter(invitation, name, false);}
     /** Goes back to the room this browser is still a member of. */
     resume() {
         if (!this.membership || this.state.phase !== 'out') return;
         this.name = this.membership.name;
-        this.start(this.membership.room, false);
+        this.start(this.membership, false);
     }
 
     /** Leaves for good. The relay erases the room when its last member leaves. */
@@ -122,18 +137,24 @@ export class Chat {
         this.listeners.clear();
     }
 
-    private enter(room: string, name: string, create: boolean) {
+    private enter(invitation: Invitation, name: string, create: boolean, title?: string) {
         name = cleanName(name);
         if (!name || [...name].length > limits.name) throw new Error('Not a chat name');
         if (this.state.phase !== 'out') throw new Error('Already in a chat room');
+        const to = readInvitation(invitation);
         this.forget();
         this.name = name;
-        this.start(room, create);
+        this.start({...to, title}, create);
     }
 
-    private start(room: string, create: boolean) {
+    private start({room, key, title}: {room: string; key?: string; title?: string}, create: boolean) {
         this.attempts = 0;
-        this.state = {phase: 'connecting', room, members: [], knocks: [], icons: {}, messages: [], pending: [], unread: 0};
+        this.cipher = key ? new Cipher(key, room) : undefined;
+        if (create && title) {
+            this.titled = this.cipher ? this.cipher.seal('', titleId, {text: title}) : Promise.resolve(title);
+            this.titled.catch(() => {});
+        }
+        this.state = {phase: 'connecting', room, title, encrypted: Boolean(key), members: [], knocks: [], icons: {}, messages: [], pending: [], unread: 0};
         this.open(room, create);
         this.emit();
     }
@@ -142,9 +163,11 @@ export class Chat {
         const url = `${this.options.relay.replace(/\/$/, '')}/v1/rooms/${room}`;
         const socket = this.options.connect?.(url) ?? new WebSocket(url);
         this.socket = socket;
-        socket.onopen = () => {
+        socket.onopen = async () => {
+            const title = create ? await this.titled : undefined;
+            if (socket !== this.socket) return;
             const {membership} = this;
-            this.send({type: 'hello', name: this.name, ...create && {create},
+            this.send({type: 'hello', name: this.name, encrypted: Boolean(this.cipher), ...create && {create, title},
                 ...membership && {member: {id: membership.id, token: membership.token}, after: this.state.messages.at(-1)?.seq ?? 0}});
             this.heard = true;
             this.beat = setInterval(() => {
@@ -157,9 +180,20 @@ export class Chat {
         socket.onmessage = event => {
             if (socket !== this.socket) return;
             this.heard = true;
-            if (event.data !== 'pong') this.receive(JSON.parse(event.data) as FromRelay);
+            if (event.data === 'pong') return;
+            const message = JSON.parse(event.data) as FromRelay;
+            const {cipher} = this;
+            if (!cipher) return this.receive(readable(message));
+            this.inbox = this.inbox.then(async () => {
+                const opened = await open(cipher, message);
+                if (socket === this.socket) this.receive(opened);
+            }).catch(error => {console.error(error);});
         };
-        socket.onclose = () => this.lost(socket);
+        // After what arrived before it, such as why the relay closed the connection.
+        socket.onclose = () => {
+            if (this.cipher) this.inbox = this.inbox.then(() => this.lost(socket));
+            else this.lost(socket);
+        };
     }
 
     private lost(socket: WebSocket) {
@@ -182,7 +216,7 @@ export class Chat {
 
     private end(refusal?: ChatSnapshot['refusal']) {
         this.disconnect();
-        this.state = {phase: 'out', members: [], knocks: [], icons: {}, messages: [], pending: [], unread: 0, refusal, saved: this.saved()};
+        this.state = {phase: 'out', members: [], knocks: [], icons: {}, messages: [], pending: [], unread: 0, refusal, room: this.state.room, title: this.state.title};
         this.emit();
     }
 
@@ -192,14 +226,21 @@ export class Chat {
         case 'waiting':
             return this.update({phase: 'waiting'});
         case 'welcome': {
+            // Never go on in a room that is not what this person was told it is.
+            if (Boolean(message.encrypted) !== Boolean(this.cipher)) {
+                this.send({type: 'leave'});
+                this.forget();
+                return this.end('wrong-mode');
+            }
             this.attempts = 0;
-            if (message.token) this.keep({room: state.room!, name: this.name, id: message.self, token: message.token});
+            const title = message.title ?? state.title;
+            if (message.token) this.keep({room: state.room!, ...this.cipher && {key: this.cipher.key}, ...title && {title}, name: this.name, id: message.self, token: message.token});
             // What was said before coming in, or before a reload, is history and not news.
             const news = state.phase === 'reconnecting' ? message.messages.filter(item => item.from.id !== message.self).length : 0;
             const confirmed = new Set(message.messages.map(item => item.id));
             const pending = state.pending.filter(item => !confirmed.has(item.id));
             this.takesIcons = Boolean(message.icons);
-            this.update({phase: 'in', self: message.self, icons: message.icons ?? {}, members: message.members, knocks: message.knocks,
+            this.update({phase: 'in', title, self: message.self, icons: message.icons ?? {}, members: message.members, knocks: message.knocks,
                 messages: [...state.messages, ...message.messages], pending, unread: state.unread + news});
             for (const item of pending) if (!item.rejected) this.sendPending(item);
             this.showIcon();
@@ -243,7 +284,18 @@ export class Chat {
 
     private send(message: ToRelay) {this.socket?.send(JSON.stringify(message));}
     private sendPending({id, text, place}: Pending) {
-        if (this.state.phase === 'in') this.send({type: 'say', id, text, place});
+        if (this.state.phase !== 'in') return;
+        const {cipher, socket} = this, {self} = this.state;
+        if (!cipher) return this.send({type: 'say', id, text, place});
+        this.outbox = this.outbox.then(async () => {
+            const sealed = await cipher.seal(self!, id, {text, place});
+            if (socket !== this.socket) return;
+            if (sealed.length > limits.sealed) this.receive({type: 'rejected', id});
+            else this.send({type: 'say', id, text: '', sealed});
+        }).catch(error => {
+            console.error(error);
+            this.receive({type: 'rejected', id});
+        });
     }
     private update(change: Partial<ChatSnapshot>) {
         this.state = {...this.state, ...change};
@@ -251,22 +303,34 @@ export class Chat {
     }
     private emit() {for (const listener of [...this.listeners]) listener();}
 
-    private saved() {return this.membership && {room: this.membership.room, name: this.membership.name};}
-    // Storage can be blocked or full; the chat then works until the page is closed.
-    private load(): Membership | undefined {
-        try {
-            const value = JSON.parse(this.options.storage?.getItem(storageKey) ?? 'null') as Membership | null;
-            if (value && roomPattern.test(value.room) && [value.name, value.id, value.token].every(item => typeof item === 'string')) return value;
-        } catch {}
-        return undefined;
-    }
     private keep(membership: Membership) {
         this.membership = membership;
-        try {this.options.storage?.setItem(storageKey, JSON.stringify(membership));} catch {}
+        this.options.onMembership?.(membership, membership.room);
     }
     private forget() {
         const room = this.membership?.room;
         this.membership = undefined;
-        try {if (room) this.options.storage?.removeItem(storageKey);} catch {}
+        if (room) this.options.onMembership?.(undefined, room);
     }
+}
+
+const titleId = 'title';
+
+/** What a relay says in a room without encryption. Anything sealed there has no key. */
+const readable = (message: FromRelay) => mapMessages(message, item => item.sealed ? {...item, unreadable: true} : item);
+
+/** Opens what was sealed. What was not is shown as unreadable: in an encrypted room no member writes such a message. */
+async function open(cipher: Cipher, message: FromRelay): Promise<FromRelay> {
+    const all = message.type === 'welcome' ? message.messages : message.type === 'said' ? [message.message] : [];
+    const opened = new Map(await Promise.all(all.map(async ({sealed, text, place, ...item}): Promise<[number, Message]> => {
+        const said = sealed && await cipher.open(item.from.id, item.id, sealed);
+        return [item.seq, said ? {...item, ...said} : {...item, text: '', unreadable: true}];
+    })));
+    // A title that cannot be opened is left out; whoever joined knows the room by its place in the list.
+    if (message.type === 'welcome' && message.title) message = {...message, title: cleanName((await cipher.open('', titleId, message.title))?.text ?? '') || undefined};
+    return mapMessages(message, item => opened.get(item.seq)!);
+}
+function mapMessages(message: FromRelay, change: (item: Message) => Message): FromRelay {
+    if (message.type === 'welcome') return {...message, messages: message.messages.map(change)};
+    return message.type === 'said' ? {...message, message: change(message.message)} : message;
 }

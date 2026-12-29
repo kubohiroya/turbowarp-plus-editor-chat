@@ -30,7 +30,7 @@ async function pair(t) {
     await a.getByLabel('表示する名前').fill('さくら');
     await press(a, '新しい部屋を作る');
     await field(a).waitFor();
-    const room = await a.evaluate(() => window.chat.snapshot().room);
+    const room = await a.evaluate(() => window.chat.invitation());
     const b = await person(t, `${server.origin}/#twPlusChat=${room}`);
     await b.getByLabel('表示する名前').fill('そら');
     await press(b, '参加を申し込む');
@@ -80,6 +80,68 @@ test('a conversation about a block, from the invitation to the block in the othe
     await press(b, '📍 イヌ');
     await b.getByText('リンクが指すスプライトが作品にありません（イヌ）').waitFor();
 });
+
+test('someone whose editor an invitation cannot open joins by pasting it', async t => {
+    const a = await person(t);
+    await a.getByLabel('表示する名前').fill('さくら');
+    await press(a, '新しい部屋を作る');
+    await field(a).waitFor();
+    const room = await a.evaluate(() => window.chat.invitation());
+    const b = await person(t);
+    await b.getByLabel('表示する名前').fill('そら');
+    const link = b.getByLabel('招待リンク（もらったときだけ）');
+    // A link without its end is not taken for a wish to make a new room.
+    await link.fill(`https://example.com/editor.html#twPlusChat=${room.slice(0, -1)}`);
+    await press(b, '参加を申し込む');
+    assert.equal(await link.evaluate(node => node.validationMessage), '招待リンクをそのまま貼り付けてください。');
+    assert.equal(await b.evaluate(() => window.rooms.list().length), 0);
+    if (shots) await b.screenshot({path: `${shots}/paste.png`});
+    await link.fill('');
+    await b.getByRole('button', {name: '新しい部屋を作る', exact: true}).waitFor();
+    await link.fill(`一緒に作ろう https://example.com/editor.html?project_url=x#twPlusChat=${room} まってるね`);
+    await press(b, '参加を申し込む');
+    await press(a, '入れる');
+    await field(b).waitFor();
+    assert.equal(await b.evaluate(() => window.chat.invitation()), room);
+});
+
+for (const [policy, options, note] of [
+    ['required', null, '会話は暗号化されます。'], ['recommended', ['暗号化する（管理者のおすすめ）', '暗号化しない'], ''],
+    ['optional', ['暗号化する', '暗号化しない'], ''], ['plain-recommended', ['暗号化しない（管理者のおすすめ）', '暗号化する'], ''],
+    ['plain-required', null, '会話は暗号化されません。']]) {
+    test(`the maker of a room chooses among what the operator permits: ${policy}`, async t => {
+        const own = await start(0, policy);
+        t.after(() => own.stop());
+        const a = await person(t, own.origin), way = a.locator('.tw-chat-way');
+        await way.waitFor();
+        await a.getByLabel('表示する名前').fill('さくら');
+        const radios = way.getByRole('radio');
+        if (options) {
+            assert.deepEqual(await way.locator('label > span').evaluateAll(nodes => nodes.map(node => node.firstChild.data)), options);
+            assert.deepEqual(await radios.evaluateAll(nodes => nodes.map(node => node.checked)), [true, false]);
+            if (shots && policy === 'recommended') await a.screenshot({path: `${shots}/way.png`});
+            await radios.last().check();
+        } else {
+            assert.equal(await radios.count(), 0);
+            assert.match(await way.textContent(), new RegExp(note));
+        }
+        await press(a, '新しい部屋を作る');
+        await field(a).waitFor();
+        const encrypted = options ? options.at(-1) === '暗号化する' : policy === 'required';
+        assert.equal(await a.locator('.tw-chat-mode').textContent(), encrypted ? '🔒 暗号化' : '暗号化なし');
+        const invitation = await a.evaluate(() => window.chat.invitation());
+        assert.equal(invitation.includes('.'), encrypted);
+        // Whoever is invited is told before asking to join.
+        const b = await person(t, `${own.origin}/#twPlusChat=${invitation}`);
+        assert.match(await b.locator('.tw-chat-way').textContent(), encrypted ? /会話は暗号化されます/ : /会話は暗号化されません/);
+        await b.getByLabel('表示する名前').fill('そら');
+        await press(b, '参加を申し込む');
+        await press(a, '入れる');
+        await field(b).fill('やあ');
+        await field(b).press('Enter');
+        await a.getByText('やあ', {exact: true}).waitFor();
+    });
+}
 
 test('Enter that settles a conversion does not send, Shift+Enter breaks the line, and keys stay out of the editor', async t => {
     const {a} = await pair(t);
@@ -139,7 +201,7 @@ test('reload, return, and leave as the last one', async t => {
     await a.getByText('残るメッセージ').waitFor();
     await a.reload();
     if (shots) await a.screenshot({path: `${shots}/return.png`});
-    await press(a, '「さくら」として部屋に戻る');
+    await press(a, '「さくらの部屋」に戻る');
     await a.getByText('残るメッセージ').waitFor();
     await press(b, '退出');
     assert.equal(await b.getByRole('button', {name: '続ける', exact: true}).evaluate(node => node === document.activeElement), true);
@@ -148,6 +210,54 @@ test('reload, return, and leave as the last one', async t => {
     await a.waitForFunction(() => window.chat.snapshot().members.length === 1);
     await press(a, '退出');
     await a.getByText('会話はすべて消えます', {exact: false}).waitFor();
+});
+
+test('several rooms at once: each keeps its messages, its draft and its news', async t => {
+    const {a, b} = await pair(t);
+    const tab = (page, name) => page.getByRole('navigation', {name: '部屋'}).getByRole('button', {name, exact: true});
+    await field(a).fill('一つ目の書きかけ');
+    await press(a, '＋ 部屋を追加');
+    await a.getByLabel('部屋の名前').fill('ゲームの相談');
+    if (shots) await a.screenshot({path: `${shots}/add.png`});
+    await press(a, '新しい部屋を作る');
+    await field(a).waitFor();
+    assert.equal(await field(a).inputValue(), '');
+    assert.equal(await field(a).getAttribute('placeholder'), '「ゲームの相談」へのメッセージ');
+    const second = await a.evaluate(() => window.chat.invitation());
+    // The other person joins the second room too, without leaving the first.
+    await press(b, '＋ 部屋を追加');
+    await b.getByLabel('招待リンク（もらったときだけ）').fill(`https://example.com/#twPlusChat=${second}`);
+    assert.equal(await b.getByLabel('部屋の名前').isVisible(), false);
+    await b.getByLabel('表示する名前').fill('そら');
+    await press(b, '参加を申し込む');
+    await tab(b, '申し込み中の部屋').waitFor();
+    // While waiting, the first room still works.
+    await tab(b, 'さくらの部屋').click();
+    await field(b).fill('こっちは一つ目');
+    await field(b).press('Enter');
+    await tab(a, 'さくらの部屋（未読1件）').waitFor();
+    assert.equal(await a.getByText('こっちは一つ目').count(), 0);
+    await press(a, '入れる');
+    await tab(b, 'ゲームの相談').waitFor();
+    if (shots) await a.screenshot({path: `${shots}/rooms.png`});
+    await tab(a, 'さくらの部屋（未読1件）').click();
+    await a.getByText('こっちは一つ目').waitFor();
+    await tab(a, 'さくらの部屋').waitFor();
+    assert.equal(await field(a).inputValue(), '一つ目の書きかけ');
+    // After a reload both rooms come back with one press.
+    await a.reload();
+    assert.equal(await a.evaluate(() => window.rooms.list().length), 0);
+    if (shots) await a.screenshot({path: `${shots}/return.png`});
+    await press(a, '前にいた2つの部屋に戻る');
+    await tab(a, 'ゲームの相談').click();
+    await field(a).fill('二つ目から');
+    await field(a).press('Enter');
+    await tab(b, 'ゲームの相談（未読1件）').waitFor();
+    // Leaving one room shows the other.
+    await press(a, '退出');
+    await a.locator('.tw-chat-question').getByRole('button', {name: '退出', exact: true}).click();
+    await a.getByRole('heading', {name: 'さくらの部屋'}).waitFor();
+    assert.equal(await tab(a, 'ゲームの相談').count(), 0);
 });
 
 test('it fits a narrow phone, in English', async t => {
@@ -197,7 +307,7 @@ test('a chosen picture is made small and seen by the others; a GitHub icon is an
     await press(a, '新しい部屋を作る');
     await field(a).fill('やあ');
     await field(a).press('Enter');
-    const b = await person(t, `${server.origin}/#twPlusChat=${await a.evaluate(() => window.chat.snapshot().room)}`);
+    const b = await person(t, `${server.origin}/#twPlusChat=${await a.evaluate(() => window.chat.invitation())}`);
     await b.context().route('https://avatars.githubusercontent.com/**', route => route.abort());
     await b.getByLabel('表示する名前').fill('そら');
     await press(b, '参加を申し込む');

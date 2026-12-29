@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import {after, before, test} from 'node:test';
 import {Chat} from '../dist/index.js';
+import {limits} from '../dist/protocol.js';
 import {startRelay} from '../demo/server.js';
 
 const origin = 'https://editor.example';
@@ -16,8 +17,8 @@ after(() => relay.dispose());
 
 function open(t, options = {}) {
     const data = options.data ?? new Map(), sockets = [];
-    const chat = new Chat({relay: url, retryDelays: [20], storage: {getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value),
-        removeItem: key => data.delete(key)}, connect: address => {
+    const chat = new Chat({relay: url, retryDelays: [20], membership: data.get('kept'), onMembership: kept => {
+        if (kept) data.set('kept', kept); else data.delete('kept');}, connect: address => {
         const socket = new WebSocket(address, {headers: {Origin: origin}});
         sockets.push(socket);
         return socket;
@@ -30,11 +31,11 @@ function open(t, options = {}) {
         look();
     })};
 }
-async function pair(t) {
+async function pair(t, encrypted) {
     const a = open(t), b = open(t);
-    a.chat.create('さくら');
+    a.chat.create('さくら', {encrypted});
     const {room} = await a.until(state => state.phase === 'in');
-    b.chat.join(room, 'そら');
+    b.chat.join(a.chat.invitation(), 'そら');
     await b.until(state => state.phase === 'waiting');
     a.chat.admit((await a.until(state => state.knocks.length === 1)).knocks[0].id);
     await b.until(state => state.phase === 'in');
@@ -76,7 +77,7 @@ test('a reload goes back to the room without a new approval', async t => {
     b.chat.dispose();
     await a.until(state => state.members.some(item => !item.online));
     const again = open(t, {data: b.data});
-    assert.deepEqual(again.chat.snapshot().saved, {room, name: 'そら'});
+    assert.equal(b.data.get('kept').room, room);
     again.chat.resume();
     const state = await again.until(item => item.phase === 'in');
     assert.deepEqual([state.messages[0].text, state.unread], ['のこる', 0]);
@@ -84,7 +85,7 @@ test('a reload goes back to the room without a new approval', async t => {
 });
 
 test('leaving forgets the membership, and an empty room is gone', async t => {
-    const {a, b, room} = await pair(t);
+    const {a, b} = await pair(t), invitation = a.chat.invitation();
     b.chat.leave();
     assert.equal(b.data.size, 0);
     await a.until(state => state.members.length === 1);
@@ -93,7 +94,7 @@ test('leaving forgets the membership, and an empty room is gone', async t => {
     const late = open(t);
     // The relay erases the room as the last member's message arrives.
     await new Promise(resolve => setTimeout(resolve, 100));
-    late.chat.join(room, 'あとから');
+    late.chat.join(invitation, 'あとから');
     assert.equal((await late.until(state => state.phase === 'out' && state.refusal)).refusal, 'room-not-found');
 });
 
@@ -126,4 +127,46 @@ test('other pages and other addresses are turned away', async () => {
     assert.equal(await at(room, {Origin: origin}), 426);
     assert.equal(await at('/v1/rooms/short', {Upgrade: 'websocket', Origin: origin}), 404);
     assert.equal(await at('/', {}), 404);
+});
+
+test('in an encrypted room the relay sees neither words nor places; without encryption it does', async t => {
+    for (const encrypted of [true, false]) {
+        const {a, b, room} = await pair(t, encrypted);
+        const {sockets: [socket]} = b, frames = [], {onmessage} = socket;
+        socket.onmessage = event => {frames.push(event.data); onmessage(event);};
+        a.chat.say('ひみつのさくせん', {target: 'ネコ', label: 'ネコのブロック'});
+        const {messages: [message]} = await b.until(state => state.messages.length === 1);
+        assert.deepEqual([message.text, message.place], ['ひみつのさくせん', {target: 'ネコ', label: 'ネコのブロック'}]);
+        assert.equal(/ひみつ|ネコ/.test(frames.join()), !encrypted);
+        assert.equal(a.chat.invitation() === room, !encrypted);
+        // The address that is asked for never holds the key.
+        assert.ok(a.sockets.every(item => item.url.endsWith(`/v1/rooms/${room}`)));
+        a.chat.leave(); b.chat.leave();
+    }
+});
+
+test('a sealed message cannot be changed, moved to another author or repeated under another id', async () => {
+    const {Cipher, newKey} = await import('../dist/cipher.js');
+    const key = newKey(), cipher = new Cipher(key, 'room'), sealed = await cipher.seal('a', '1', {text: 'やあ'});
+    assert.deepEqual(await cipher.open('a', '1', sealed), {text: 'やあ'});
+    assert.equal(await cipher.open('b', '1', sealed), undefined);
+    assert.equal(await cipher.open('a', '2', sealed), undefined);
+    assert.equal(await new Cipher(key, 'other').open('a', '1', sealed), undefined);
+    assert.equal(await new Cipher(newKey(), 'room').open('a', '1', sealed), undefined);
+    assert.equal(await cipher.open('a', '1', (sealed[0] === 'A' ? 'B' : 'A') + sealed.slice(1)), undefined);
+    assert.notEqual(await cipher.seal('a', '1', {text: 'やあ'}), sealed);
+    const long = await cipher.seal('a'.repeat(22), 'b'.repeat(22), {text: '😀'.repeat(limits.text), place: {target: '語'.repeat(limits.id), block: '語'.repeat(limits.id), label: '語'.repeat(limits.label)}});
+    assert.ok(long.length <= limits.sealed);
+});
+
+test('the policy is told to the editor, and a misspelled one permits nothing', async t => {
+    const at = (relay, from = origin) => relay.dispatchFetch('http://relay/v1/policy', {headers: {Origin: from}});
+    const answer = await at(relay);
+    assert.deepEqual(await answer.json(), {encryption: 'recommended'});
+    assert.equal(answer.headers.get('access-control-allow-origin'), origin);
+    assert.equal((await at(relay, 'https://other.example')).status, 403);
+    const wrong = await startRelay(origin, 0, 'require');
+    t.after(() => wrong.relay.dispose());
+    const status = await wrong.relay.dispatchFetch(`http://relay/v1/rooms/${'A'.repeat(22)}`, {headers: {Origin: origin, Upgrade: 'websocket'}}).then(response => response.status, () => 500);
+    assert.equal(status, 500);
 });
