@@ -161,3 +161,53 @@ test('it fits a narrow phone, in English', async t => {
     assert.ok(await page.locator('.tw-chat-log').evaluate(node => node.scrollWidth <= node.clientWidth));
     if (shots) await page.screenshot({path: `${shots}/phone.png`});
 });
+
+test('a chosen picture is made small and seen by the others; a GitHub icon is announced before it is shown', async t => {
+    const a = await person(t);
+    await a.context().route('https://avatars.githubusercontent.com/**', route => route.fulfill({contentType: 'image/svg+xml',
+        headers: {'access-control-allow-origin': '*'}, body: '<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><rect width="96" height="96" fill="green"/></svg>'}));
+    await a.evaluate(() => window.profile.setAccount(7));
+    await a.getByText('あなたのGitHubアカウントがわかることがあります。', {exact: false}).waitFor();
+    await press(a, '名前とアイコンを設定');
+    const dialog = a.getByRole('dialog', {name: 'チャットの名前とアイコン'});
+    // The advice is what is seen first, also in a low window.
+    assert.equal(await dialog.evaluate(node => node.scrollTop), 0);
+    await dialog.getByText('本当の名前、学校の名前、住所、電話番号は書かないでください。').waitFor();
+    if (shots) await a.screenshot({path: `${shots}/care.png`});
+    await dialog.getByLabel('名前（ニックネーム）').fill('さくら');
+    await dialog.getByLabel('自分で選んだ画像').check();
+    await dialog.getByRole('button', {name: '保存'}).click();
+    await dialog.getByText('画像ファイルを選んでください。').waitFor();
+    // A large noisy photograph is the hardest to make small.
+    const photo = await a.evaluate(() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 900; canvas.height = 600;
+        const context = canvas.getContext('2d'), data = context.createImageData(900, 600);
+        for (let i = 0; i < data.data.length; i++) data.data[i] = i % 4 === 3 ? 255 : Math.random() * 256;
+        context.putImageData(data, 0, 0);
+        return canvas.toDataURL('image/png').split(',')[1];
+    });
+    await dialog.getByLabel('画像ファイル').setInputFiles({name: 'photo.png', mimeType: 'image/png', buffer: Buffer.from(photo, 'base64')});
+    await dialog.locator('.tw-chat-avatar img').waitFor();
+    if (shots) await a.screenshot({path: `${shots}/profile.png`});
+    await dialog.getByRole('button', {name: '保存'}).click();
+    await dialog.waitFor({state: 'detached'});
+    assert.equal(await a.getByLabel('表示する名前').inputValue(), 'さくら');
+    await press(a, '新しい部屋を作る');
+    await field(a).fill('やあ');
+    await field(a).press('Enter');
+    const b = await person(t, `${server.origin}/#twPlusChat=${await a.evaluate(() => window.chat.snapshot().room)}`);
+    await b.context().route('https://avatars.githubusercontent.com/**', route => route.abort());
+    await b.getByLabel('表示する名前').fill('そら');
+    await press(b, '参加を申し込む');
+    await press(a, '入れる');
+    const icon = b.locator('.tw-chat-message .tw-chat-avatar');
+    await icon.locator('img[src^="data:image/"]').waitFor();
+    assert.ok((await icon.locator('img').getAttribute('src')).length <= 8000);
+    // A change reaches the messages already shown. The letter stays when GitHub cannot be reached.
+    await a.evaluate(() => window.profile.set({name: 'さくら', use: 'account'}));
+    await b.waitForFunction(() => Object.values(window.chat.snapshot().icons).some(item => item.github === 7));
+    await b.waitForFunction(() => !document.querySelector('.tw-chat-message img'));
+    assert.equal(await icon.textContent(), 'さ');
+    await a.locator('.tw-chat-message img[src="https://avatars.githubusercontent.com/u/7?s=96"]').waitFor();
+});

@@ -4,7 +4,7 @@
  * Durable Object in worker.ts gives it storage and connections. Members are equals: any of them can let others in,
  * and the room and its messages are erased when the last one leaves or after a week without activity.
  */
-import {limits, randomId, readToRelay, type FromRelay, type Member, type Message, type RefusalCode, type ToRelay} from '../protocol.js';
+import {limits, randomId, readToRelay, type FromRelay, type Icon, type Member, type Message, type RefusalCode, type ToRelay} from '../protocol.js';
 
 export const retention = 7 * 24 * 60 * 60 * 1000;
 const burst = 10;
@@ -31,6 +31,8 @@ type RoomRecord = {members: StoredMember[]; seq: number; joined: number; touched
 
 const messageKey = (seq: number) => `message:${String(seq).padStart(12, '0')}`;
 
+const iconKey = (member: string) => `icon:${member}`;
+
 async function hash(token: string) {
     const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
     return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
@@ -39,6 +41,8 @@ async function hash(token: string) {
 export class ChatRoom {
     private record: RoomRecord | undefined;
     private messages: Message[] = [];
+    /** By member id. They are kept apart from the room, which is written with every message. */
+    private icons = new Map<string, Icon>();
     private loaded = false;
     private queue: Promise<unknown> = Promise.resolve();
     private readonly allowance = new WeakMap<Peer, {left: number; at: number}>();
@@ -81,6 +85,7 @@ export class ChatRoom {
             if (!this.loaded) {
                 this.record = await this.store.get<RoomRecord>('room');
                 this.messages = [...(await this.store.list<Message>({prefix: 'message:'})).values()];
+                this.icons = new Map([...await this.store.list<Icon>({prefix: iconKey('')})].map(([key, icon]) => [key.slice(iconKey('').length), icon]));
                 this.loaded = true;
             }
             return work();
@@ -95,6 +100,7 @@ export class ChatRoom {
         if (message.type === 'leave') return this.leave(peer);
         if ('knock' in state || message.type === 'hello') return this.refuse(peer, 'bad-message');
         if (message.type === 'say') return this.say(peer, state.member, message);
+        if (message.type === 'icon') return this.setIcon(peer, state.member, message.icon);
         await this.answer(message.id, message.type === 'admit');
     }
 
@@ -156,6 +162,18 @@ export class ChatRoom {
         this.tell({type: 'said', message});
     }
 
+    private async setIcon(peer: Peer, id: string, icon: Icon | null) {
+        if (!this.allow(peer)) return;
+        if (icon) {
+            this.icons.set(id, icon);
+            await this.store.put(iconKey(id), icon);
+        } else {
+            this.icons.delete(id);
+            await this.store.delete(iconKey(id));
+        }
+        this.tell({type: 'icon', id, icon});
+    }
+
     private async leave(peer: Peer) {
         const state = peer.state!;
         if ('knock' in state) {
@@ -169,6 +187,8 @@ export class ChatRoom {
             if (other.state && 'member' in other.state && other.state.member === state.member) this.depart(other);
         }
         if (room.members.length) {
+            this.icons.delete(state.member);
+            await this.store.delete(iconKey(state.member));
             await this.touch();
             return this.tellMembers();
         }
@@ -185,6 +205,7 @@ export class ChatRoom {
     private async erase() {
         this.record = undefined;
         this.messages = [];
+        this.icons.clear();
         await this.store.deleteAll();
     }
 
@@ -212,7 +233,8 @@ export class ChatRoom {
 
     private welcome(peer: Peer, after = 0, token?: string) {
         this.send(peer, {type: 'welcome', self: (peer.state as {member: string}).member, ...token && {token},
-            members: this.presence(), knocks: this.knocks(), messages: this.messages.filter(item => item.seq > after)});
+            members: this.presence(), knocks: this.knocks(), messages: this.messages.filter(item => item.seq > after),
+            icons: Object.fromEntries(this.icons)});
     }
 
     private tellMembers(except?: Peer) {this.tell({type: 'members', members: this.presence()}, except);}

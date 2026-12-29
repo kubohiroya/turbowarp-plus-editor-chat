@@ -2,8 +2,11 @@
 /** The conversation as the lessons show it: a dark heading, a light blue log and a speech bubble for each message. */
 import type {Chat, ChatSnapshot, Pending} from './chat.js';
 import {projectFocusStage} from '@kubohiroya/turbowarp-plus-editor-project-model/project-focus';
+import {drawIcon} from './icon.js';
 import {invitationLink} from './invitation.js';
 import type {Places} from './places.js';
+import type {Profile} from './profile.js';
+import {openProfileDialog} from './profile-dialog.js';
 import {cleanName, limits, type Member, type Message, type Place} from './protocol.js';
 
 export interface ChatPanelOptions {
@@ -15,6 +18,8 @@ export interface ChatPanelOptions {
     invited?: string;
     /** Without it, messages cannot point at the project. */
     places?: Places;
+    /** The name and the icon this person has chosen. */
+    profile?: Profile;
 }
 
 const words = {
@@ -22,7 +27,10 @@ const words = {
     intro: ['離れた場所にいる仲間と、話しながら作品を作れます。作品そのものは共有しません。', 'Talk with collaborators elsewhere while you work. The project itself is not shared.'],
     invited: ['チャットに招待されています。名前を入れて、参加を申し込んでください。', 'You are invited to a chat. Enter a name and ask to join.'],
     name: ['表示する名前', 'Name to show'],
-    nickname: ['本名でなくてもかまいません。', 'It does not have to be your real name.'],
+    nickname: ['本名ではなく、ニックネームにしてください。', 'Use a nickname, not your real name.'],
+    profile: ['名前とアイコンを設定', 'Set name and icon'],
+    account: ['GitHubのアイコンが相手に見えます。あなたのGitHubアカウントがわかることがあります。', 'Others see your GitHub icon and may find out which account is yours.'],
+    picture: ['このアイコンが相手に見えます。', 'Others see this icon.'],
     create: ['新しい部屋を作る', 'Create a room'],
     join: ['参加を申し込む', 'Ask to join'],
     retention: ['会話は中継サーバーに保存され、全員が退出したとき、または7日間使わなかったときに消えます。', 'The relay server keeps the conversation until everyone leaves, or for 7 days without use.'],
@@ -69,7 +77,7 @@ const refusals: Record<NonNullable<ChatSnapshot['refusal']>, readonly [string, s
 };
 const webLink = /https:\/\/[^\s<>"'「」（）、。]+/gu;
 
-export function mountChatPanel(element: HTMLElement, {chat, locale, page, invited, places}: ChatPanelOptions) {
+export function mountChatPanel(element: HTMLElement, {chat, locale, page, invited, places, profile}: ChatPanelOptions) {
     const ja = locale.startsWith('ja');
     const say = (key: keyof typeof words) => words[key][ja ? 0 : 1];
     const make = <K extends keyof HTMLElementTagNameMap>(tag: K, className = '', ...children: (Node | string)[]) => {
@@ -107,7 +115,28 @@ export function mountChatPanel(element: HTMLElement, {chat, locale, page, invite
         const input = make('input');
         input.required = true;
         input.autocomplete = 'off';
+        input.value = profile?.get().name ?? '';
         const form = make('form', '', make('label', '', say('name'), input), make('small', '', say('nickname')));
+        let stop: (() => void) | undefined;
+        if (profile) {
+            const portrait = make('span', 'tw-chat-avatar'), seen = make('small');
+            portrait.setAttribute('aria-hidden', 'true');
+            const draw = () => {
+                const icon = profile.icon();
+                drawIcon(portrait, cleanName(input.value), icon);
+                seen.textContent = say(icon && 'github' in icon ? 'account' : 'picture');
+            };
+            let known = input.value;
+            stop = profile.subscribe(() => {
+                // A name typed here is kept, unless the settings now have another one.
+                if (profile.get().name !== known) input.value = known = profile.get().name;
+                draw();
+            });
+            input.addEventListener('input', draw);
+            draw();
+            form.append(make('div', 'tw-chat-preview', portrait, seen),
+                button(say('profile'), () => {openProfileDialog(root.ownerDocument, {profile, locale});}));
+        }
         const submit = make('button', back ? '' : 'tw-chat-main', say(invited ? 'join' : 'create'));
         form.append(submit);
         input.addEventListener('input', () => {
@@ -123,7 +152,7 @@ export function mountChatPanel(element: HTMLElement, {chat, locale, page, invite
         });
         body.append(form, make('small', '', say('retention')));
         root.replaceChildren(heading(), body);
-        return {name: 'out', update() {}};
+        return {name: 'out', update() {}, dispose: stop};
     }
 
     function pause(name: 'connecting' | 'waiting') {
@@ -278,9 +307,11 @@ export function mountChatPanel(element: HTMLElement, {chat, locale, page, invite
             }
             return node;
         };
-        const avatar = ({name, color}: Pick<Member, 'name' | 'color'>) => {
-            const node = make('span', 'tw-chat-avatar', [...name][0]!);
-            node.dataset.color = String(color);
+        let icons = chat.snapshot().icons;
+        const avatar = ({id, name, color}: Member) => {
+            const node = make('span', 'tw-chat-avatar');
+            drawIcon(node, name, icons[id]);
+            Object.assign(node.dataset, {color, member: id, name});
             node.setAttribute('aria-hidden', 'true');
             return node;
         };
@@ -317,7 +348,15 @@ export function mountChatPanel(element: HTMLElement, {chat, locale, page, invite
             make('div', 'tw-chat-conversation', log, latest), notice, form);
         return {
             name: 'in',
-            update({phase, members, knocks: asking, messages, pending, self}: ChatSnapshot) {
+            update({phase, members, knocks: asking, messages, pending, self, icons: next}: ChatSnapshot) {
+                if (next !== icons) {
+                    const before = icons;
+                    icons = next;
+                    for (const node of log.querySelectorAll<HTMLElement>('.tw-chat-avatar')) {
+                        const id = node.dataset.member!;
+                        if (JSON.stringify(before[id]) !== JSON.stringify(icons[id])) drawIcon(node, node.dataset.name!, icons[id]);
+                    }
+                }
                 connection.hidden = phase === 'in';
                 redraw(people, members, () => members.map(member => {
                     const note = [member.id === self && say('you'), !member.online && say('offline')].filter(Boolean).join(ja ? '・' : ', ');
