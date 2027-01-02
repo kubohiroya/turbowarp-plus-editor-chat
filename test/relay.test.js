@@ -100,16 +100,25 @@ test('leaving forgets the membership, and an empty room is gone', async t => {
 });
 
 test('a silent connection is noticed and replaced', async t => {
-    const a = open(t, {chat: {heartbeat: 60}});
+    // The test moves the clock, so that a slow machine does not look like a silent relay.
+    t.mock.timers.enable({apis: ['setInterval']});
+    const a = open(t), check = () => t.mock.timers.tick(25000);
     a.chat.create('さくら');
     await a.until(state => state.phase === 'in');
+    const [socket] = a.sockets;
     // With answers coming, it stays.
-    await new Promise(resolve => setTimeout(resolve, 300));
+    for (let time = 0; time < 3; time++) {
+        const answer = new Promise(resolve => socket.addEventListener('message', ({data}) => {if (data === 'pong') resolve();}));
+        check();
+        await answer;
+    }
+    assert.equal(a.chat.snapshot().phase, 'in');
     assert.equal(a.sockets.length, 1);
-    a.sockets[0].onmessage = () => {};
-    const {onmessage} = a.sockets[0];
-    assert.ok(onmessage);
-    await a.until(state => state.phase === 'reconnecting');
+    socket.onmessage = () => {};
+    check();
+    assert.equal(a.chat.snapshot().phase, 'in');
+    check();
+    assert.equal(a.chat.snapshot().phase, 'reconnecting');
     await a.until(state => state.phase === 'in');
     assert.equal(a.sockets.length, 2);
 });
