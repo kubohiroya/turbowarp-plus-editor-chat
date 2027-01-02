@@ -19,6 +19,7 @@ export interface ChatSnapshot {
     /** Whether the relay cannot read what is said in this room. */
     encrypted?: boolean;
     self?: string;
+    recordingSupported?: true;
     members: readonly Presence[];
     knocks: readonly Knock[];
     /** By member id; members without one show the first letter of the name. */
@@ -126,6 +127,13 @@ export class Chat {
 
     admit(id: string) {if (this.state.phase === 'in') this.send({type: 'admit', id});}
     deny(id: string) {if (this.state.phase === 'in') this.send({type: 'deny', id});}
+
+    /** Notify the room about this connection. The host repeats the current state on each welcome. */
+    setRecording(active: boolean) {
+        if (!this.state.recordingSupported || this.state.phase !== 'in' || this.socket?.readyState !== 1) return false;
+        this.send({type: 'recording', active});
+        return true;
+    }
 
     /** The conversation is on show up to its end. */
     read() {if (this.state.unread) this.update({unread: 0});}
@@ -240,7 +248,7 @@ export class Chat {
             const confirmed = new Set(message.messages.map(item => item.id));
             const pending = state.pending.filter(item => !confirmed.has(item.id));
             this.takesIcons = Boolean(message.icons);
-            this.update({phase: 'in', title, self: message.self, icons: message.icons ?? {}, members: message.members, knocks: message.knocks,
+            this.update({phase: 'in', title, self: message.self, recordingSupported: message.recordingSupported, icons: message.icons ?? {}, members: message.members, knocks: message.knocks,
                 messages: [...state.messages, ...message.messages], pending, unread: state.unread + news});
             for (const item of pending) if (!item.rejected) this.sendPending(item);
             this.showIcon();

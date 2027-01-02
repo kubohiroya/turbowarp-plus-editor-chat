@@ -12,7 +12,7 @@ const refill = 1000;
 const colors = 8;
 
 /** Kept with the connection, so that it outlives a sleeping relay. */
-export type PeerState = {member: string} | {knock: string; name: string} | null;
+export type PeerState = {member: string; recording?: true} | {knock: string; name: string} | null;
 export interface Peer {
     state: PeerState;
     send(text: string): void;
@@ -101,6 +101,13 @@ export class ChatRoom {
         if (!state) return message.type === 'hello' ? this.hello(peer, message) : this.refuse(peer, 'bad-message');
         if (message.type === 'leave') return this.leave(peer);
         if ('knock' in state || message.type === 'hello') return this.refuse(peer, 'bad-message');
+        if (message.type === 'recording') {
+            if (Boolean(state.recording) === message.active) return;
+            // Never drop a stop or silently skip a start when a participant is sending too quickly.
+            if (message.active && !this.allow(peer)) return this.refuse(peer, 'bad-message');
+            peer.state = {member: state.member, ...message.active && {recording: true}};
+            return this.tellMembers();
+        }
         if (message.type === 'say') return this.say(peer, state.member, message);
         if (message.type === 'icon') return this.setIcon(peer, state.member, message.icon);
         await this.answer(message.id, message.type === 'admit');
@@ -233,14 +240,21 @@ export class ChatRoom {
     }
 
     private presence() {
-        const online = new Set([...this.peers()].map(({state}) => state && 'member' in state && state.member));
-        return this.record!.members.map(({id, name, color}) => ({id, name, color, online: online.has(id)}));
+        const online = new Set<string>(), recording = new Set<string>();
+        for (const {state} of this.peers()) {
+            if (!state || !('member' in state)) continue;
+            online.add(state.member);
+            if (state.recording) recording.add(state.member);
+        }
+        return this.record!.members.map(({id, name, color}) => ({
+            id, name, color, online: online.has(id), ...recording.has(id) && {recording: true as const}
+        }));
     }
 
     private welcome(peer: Peer, after = 0, token?: string) {
         this.send(peer, {type: 'welcome', self: (peer.state as {member: string}).member, ...token && {token}, encrypted: Boolean(this.record!.encrypted), title: this.record!.title,
             members: this.presence(), knocks: this.knocks(), messages: this.messages.filter(item => item.seq > after),
-            icons: Object.fromEntries(this.icons)});
+            icons: Object.fromEntries(this.icons), recordingSupported: true});
     }
 
     private tellMembers(except?: Peer) {this.tell({type: 'members', members: this.presence()}, except);}

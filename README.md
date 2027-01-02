@@ -63,6 +63,10 @@ const panel = mountChatPanel(element, {rooms, locale, page, invited: invitedRoom
 
 Create one `Chat` per page. It stays connected while the panel is closed, and `chat.snapshot().unread` counts what was missed.
 
+### Recording status for project hosts
+
+When `snapshot().recordingSupported` is true, project hosts call `chat.setRecording(active)` on joining, reconnecting and changing recording status. If any connection of a member reports recording, that member has `Presence.recording` set to true. The relay sees this status. It is held on the connection only and cleared on disconnect. It is never added to stored room records or messages. Status is self-reported and cannot detect external recorders. Upgrade the relay first and remove host integration before rolling back.
+
 ## The relay
 
 `@kubohiroya/turbowarp-plus-editor-chat/relay` runs on Cloudflare Workers with one Durable Object per room. List the editor's origins in `ALLOWED_ORIGINS` in [wrangler.toml](wrangler.toml), then deploy. `tw-editor://.` is TurboWarp Plus Desktop:
