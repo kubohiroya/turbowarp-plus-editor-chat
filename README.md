@@ -27,6 +27,12 @@ Members are equals; the person who created the room has no special rights. Names
 
 A new icon reaches the others at once. A new name applies the next time you enter a room.
 
+### Keeping a conversation in a GitHub Issue
+
+When the host gives `issues` and the maker of the room can write to the project's repository, the conversation can be kept in a new or an existing Issue. Such a room is not encrypted. In a public repository anyone can read the conversation, and whoever asks to join is told so first.
+
+What everyone says is written about every 30 seconds with the GitHub account of one person among those who chose "Save with my account". When that person leaves, another one who chose it takes over. Comments written in the Issue appear in the chat. One person can save 4 rooms at once. The number of messages not saved yet is shown above the conversation. After the relay has erased the room, choosing the same Issue goes on where it stopped. See the [design](docs/issue-log.ja.md) (Japanese).
+
 ## What is stored
 
 - **Relay**: members' names and icons (an icon is erased when its member leaves), the latest 500 messages, and hashes of the membership tokens. All are erased when the last member leaves, or after 7 days without use. In an encrypted room it cannot read the words or the places in the project. In a room without encryption the relay's operator can read them. The operator sees names, icons and times in both.
@@ -82,9 +88,11 @@ A connection may send 10 messages at once and then one per second. A room holds 
 
 The IP address is only used for counting. The relay does not store it.
 
+`ISSUE_LOG = "forbidden"` in `wrangler.toml` stops new rooms from being kept in an Issue; the default is `allowed`. Publish a relay that supports this before editors that use it.
+
 ## Trying and testing
 
-- `npm run demo` starts a stand-in project with a local relay. Open the page in two browser profiles.
+- `npm run demo` starts a stand-in project with a local relay. Open the page in two browser profiles. With `?github=sakura`, a stand-in for GitHub lets you try rooms kept in an Issue.
 - `npm test` checks the rules of a room, and the client against the Worker on a local workerd.
 - `npm run test:browser` checks the screen with two headless browsers.
 

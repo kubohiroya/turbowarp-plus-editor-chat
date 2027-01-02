@@ -112,7 +112,7 @@ for (const [policy, options, note] of [
     test(`the maker of a room chooses among what the operator permits: ${policy}`, async t => {
         const own = await start(0, policy);
         t.after(() => own.stop());
-        const a = await person(t, own.origin), way = a.locator('.tw-chat-way');
+        const a = await person(t, own.origin), way = a.locator('.tw-chat-way:not(.tw-chat-kept)');
         await way.waitFor();
         await a.getByLabel('表示する名前').fill('さくら');
         const radios = way.getByRole('radio');
@@ -133,7 +133,7 @@ for (const [policy, options, note] of [
         assert.equal(invitation.includes('.'), encrypted);
         // Whoever is invited is told before asking to join.
         const b = await person(t, `${own.origin}/#twPlusChat=${invitation}`);
-        assert.match(await b.locator('.tw-chat-way').textContent(), encrypted ? /会話は暗号化されます/ : /会話は暗号化されません/);
+        assert.match(await b.locator('.tw-chat-way:not(.tw-chat-kept)').textContent(), encrypted ? /会話は暗号化されます/ : /会話は暗号化されません/);
         await b.getByLabel('表示する名前').fill('そら');
         await press(b, '参加を申し込む');
         await press(a, '入れる');

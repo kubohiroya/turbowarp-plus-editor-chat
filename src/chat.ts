@@ -5,12 +5,15 @@
  */
 import {Cipher} from './cipher.js';
 import {newInvitation, readInvitation, type Invitation} from './invitation.js';
+import type {IssueLogHost} from './issue-host.js';
+import type {IssueRoom} from './issue-room.js';
 import type {Profile} from './profile.js';
-import {cleanName, limits, randomId, readIcon, type FromRelay, type Icon, type Knock, type Message, type Place, type Presence,
-    type RefusalCode, type ToRelay} from './protocol.js';
+import {cleanName, limits, randomId, readIcon, type FromRelay, type Icon, type IssueState, type Knock, type Message, type Place, type Presence,
+    type RefusalCode, type Told, type ToRelay} from './protocol.js';
+import {inFrames, Scribe, type LogProblem, type ScribeOptions} from './scribe.js';
 
 export type Phase = 'out' | 'connecting' | 'waiting' | 'in' | 'reconnecting';
-export interface Pending {id: string; text: string; place?: Place; rejected: boolean}
+export interface Pending {id: string; text: string; place?: Place; rejected: boolean; reason?: 'not-logged'}
 export interface ChatSnapshot {
     phase: Phase;
     room?: string;
@@ -27,6 +30,11 @@ export interface ChatSnapshot {
     messages: readonly Message[];
     /** Said here, and not yet confirmed by the relay. */
     pending: readonly Pending[];
+    /** The Issue that keeps the conversation. */
+    issue?: IssueState;
+    /** Whether this editor may write to it, and why it cannot. */
+    writes?: boolean;
+    logProblem?: LogProblem;
     /** Messages of others since the conversation was last on show. */
     unread: number;
     /** Why the last attempt ended. */
@@ -41,13 +49,16 @@ export interface ChatOptions {
     onMembership?(membership: Membership | undefined, room: string): void;
     /** Whose icon the members see. */
     profile?: Pick<Profile, 'icon' | 'subscribe'>;
+    /** Without it, this editor cannot keep a conversation in an Issue. */
+    issues?: IssueLogHost;
+    scribe?: ScribeOptions;
     connect?(url: string): WebSocket;
     /** Milliseconds before each new attempt after the connection is lost; the last one repeats. */
     retryDelays?: readonly number[];
     /** How often to check a silent connection, in milliseconds. */
     heartbeat?: number;
 }
-export type Membership = {room: string; key?: string; title?: string; name: string; id: string; token: string};
+export type Membership = {room: string; key?: string; title?: string; name: string; id: string; token: string; writes?: boolean};
 
 export class Chat {
     private readonly listeners = new Set<() => void>();
@@ -66,6 +77,9 @@ export class Chat {
     private retry: ReturnType<typeof setTimeout> | undefined;
     private beat: ReturnType<typeof setInterval> | undefined;
     private heard = false;
+    private told: Told = 'unknown';
+    private made: IssueRoom | undefined;
+    private scribe: Scribe | undefined;
 
     constructor(private readonly options: ChatOptions) {
         this.membership = options.membership;
@@ -90,8 +104,12 @@ export class Chat {
         if (title && [...title].length > limits.title) throw new Error('Not a chat room title');
         this.enter(newInvitation(encrypted), name, true, title);
     }
-    /** Asks the members of a room to let this person in. */
-    join(invitation: Invitation, name: string) {this.enter(invitation, name, false);}
+    /** Opens the room of an Issue, with what the Issue already has of it. */
+    createFor(made: IssueRoom, name: string, {title, writes}: {title?: string; writes: boolean}) {
+        this.enter(made.room, name, true, title, 'unknown', made, writes);
+    }
+    /** Asks the members of a room to let this person in. `told` is who can read it, as this person was told. */
+    join(invitation: Invitation, name: string, told: Told = 'unknown') {this.enter(invitation, name, false, undefined, told);}
     /** Goes back to the room this browser is still a member of. */
     resume() {
         if (!this.membership || this.state.phase !== 'out') return;
@@ -135,6 +153,18 @@ export class Chat {
         return true;
     }
 
+    /** Lets this editor write the conversation to the Issue with this person's account, or no longer. */
+    setWrites(writes: boolean) {
+        if (!this.options.issues || !this.state.issue || writes === Boolean(this.state.writes)) return;
+        this.update({writes, logProblem: undefined});
+        if (this.membership) this.keep({...this.membership, writes});
+        if (this.state.phase === 'in') this.send({type: 'scribe', ready: writes});
+    }
+    /** Writes what is not in the Issue yet. Only the editor that writes can do it. */
+    async log() {return this.scribe ? this.scribe.visit() : false;}
+    /** Goes on writing although the repository became public. */
+    goOn() {if (this.state.phase === 'in') this.send({type: 'go-on'});}
+
     /** The conversation is on show up to its end. */
     read() {if (this.state.unread) this.update({unread: 0});}
 
@@ -145,24 +175,26 @@ export class Chat {
         this.listeners.clear();
     }
 
-    private enter(invitation: Invitation, name: string, create: boolean, title?: string) {
+    private enter(invitation: Invitation, name: string, create: boolean, title?: string, told: Told = 'unknown', made?: IssueRoom, writes = false) {
         name = cleanName(name);
         if (!name || [...name].length > limits.name) throw new Error('Not a chat name');
         if (this.state.phase !== 'out') throw new Error('Already in a chat room');
         const to = readInvitation(invitation);
         this.forget();
         this.name = name;
-        this.start({...to, title}, create);
+        this.told = told;
+        this.made = made;
+        this.start({...to, title, writes}, create);
     }
 
-    private start({room, key, title}: {room: string; key?: string; title?: string}, create: boolean) {
+    private start({room, key, title, writes = false}: {room: string; key?: string; title?: string; writes?: boolean}, create: boolean) {
         this.attempts = 0;
         this.cipher = key ? new Cipher(key, room) : undefined;
         if (create && title) {
             this.titled = this.cipher ? this.cipher.seal('', titleId, {text: title}) : Promise.resolve(title);
             this.titled.catch(() => {});
         }
-        this.state = {phase: 'connecting', room, title, encrypted: Boolean(key), members: [], knocks: [], icons: {}, messages: [], pending: [], unread: 0};
+        this.state = {phase: 'connecting', room, title, encrypted: Boolean(key), writes: writes && Boolean(this.options.issues), members: [], knocks: [], icons: {}, messages: [], pending: [], unread: 0};
         this.open(room, create);
         this.emit();
     }
@@ -174,8 +206,9 @@ export class Chat {
         socket.onopen = async () => {
             const title = create ? await this.titled : undefined;
             if (socket !== this.socket) return;
-            const {membership} = this;
-            this.send({type: 'hello', name: this.name, encrypted: Boolean(this.cipher), ...create && {create, title},
+            const {membership, made} = this;
+            this.send({type: 'hello', name: this.name, encrypted: Boolean(this.cipher), ...create ? {create, title} : {told: this.told},
+                ...create && made && {issue: {...made.issue, from: made.from, since: made.since}},
                 ...membership && {member: {id: membership.id, token: membership.token}, after: this.state.messages.at(-1)?.seq ?? 0}});
             this.heard = true;
             this.beat = setInterval(() => {
@@ -217,6 +250,7 @@ export class Chat {
     private disconnect() {
         clearTimeout(this.retry);
         clearInterval(this.beat);
+        this.onDuty(false);
         const socket = this.socket;
         this.socket = undefined;
         socket?.close();
@@ -242,18 +276,28 @@ export class Chat {
             }
             this.attempts = 0;
             const title = message.title ?? state.title;
-            if (message.token) this.keep({room: state.room!, ...this.cipher && {key: this.cipher.key}, ...title && {title}, name: this.name, id: message.self, token: message.token});
+            if (message.token) this.keep({room: state.room!, ...this.cipher && {key: this.cipher.key}, ...title && {title}, name: this.name, id: message.self, token: message.token, ...state.writes && {writes: true}});
             // What was said before coming in, or before a reload, is history and not news.
-            const news = state.phase === 'reconnecting' ? message.messages.filter(item => item.from.id !== message.self).length : 0;
+            const had = new Set(state.messages.map(item => item.seq));
+            const news = state.phase === 'reconnecting' ? message.messages.filter(item => item.from.id !== message.self && !had.has(item.seq)).length : 0;
             const confirmed = new Set(message.messages.map(item => item.id));
             const pending = state.pending.filter(item => !confirmed.has(item.id));
             this.takesIcons = Boolean(message.icons);
             this.update({phase: 'in', title, self: message.self, recordingSupported: message.recordingSupported, icons: message.icons ?? {}, members: message.members, knocks: message.knocks,
-                messages: [...state.messages, ...message.messages], pending, unread: state.unread + news});
+                messages: merge(state.messages, message.messages), issue: message.issue, pending, unread: state.unread + news});
             for (const item of pending) if (!item.rejected) this.sendPending(item);
             this.showIcon();
+            if (this.made) for (const messages of inFrames(this.made.past)) this.send({type: 'past', messages});
+            this.made = undefined;
+            if (message.issue && state.writes) this.send({type: 'scribe', ready: true});
             return;
         }
+        case 'issue':
+            this.onDuty(message.duty);
+            return this.update({issue: message.issue});
+        case 'changed':
+            return this.update({messages: merge(state.messages, message.messages),
+                unread: state.unread + message.messages.filter(item => item.github && !state.messages.some(({seq}) => seq === item.seq)).length});
         case 'members':
             return this.update({members: message.members, icons: Object.fromEntries(
                 Object.entries(state.icons).filter(([id]) => message.members.some(member => member.id === id)))});
@@ -271,7 +315,7 @@ export class Chat {
                 unread: state.unread + (own ? 0 : 1)});
         }
         case 'rejected':
-            return this.update({pending: state.pending.map(item => item.id === message.id ? {...item, rejected: true} : item)});
+            return this.update({pending: state.pending.map(item => item.id === message.id ? {...item, rejected: true, reason: message.reason} : item)});
         case 'refused':
             this.forget();
             return this.end(message.code);
@@ -280,6 +324,23 @@ export class Chat {
             this.forget();
             return this.end();
         }
+    }
+
+    /** Starts or stops writing to the Issue, as the relay says. */
+    private onDuty(duty: boolean) {
+        if (duty === Boolean(this.scribe)) return;
+        this.scribe?.stop();
+        this.scribe = undefined;
+        if (!duty) return;
+        this.scribe = new Scribe(this.options.issues!, {
+            room: this.state.room!,
+            state: () => this.state,
+            send: message => this.send(message),
+            problem: logProblem => {if (logProblem !== this.state.logProblem) this.update({logProblem});}
+        }, this.options.scribe);
+        // After the state that comes with the duty is known.
+        const {scribe} = this;
+        void Promise.resolve().then(() => scribe.start());
     }
 
     /** Tells the room this person's icon when it shows another one. */
@@ -320,6 +381,12 @@ export class Chat {
         this.membership = undefined;
         if (room) this.options.onMembership?.(undefined, room);
     }
+}
+
+/** Later ones replace those with the same number. */
+function merge(before: readonly Message[], after: readonly Message[]) {
+    if (!after.length || (after[0]!.seq > (before.at(-1)?.seq ?? 0))) return [...before, ...after];
+    return [...new Map([...before, ...after].map(item => [item.seq, item])).values()].sort((a, b) => a.seq - b.seq);
 }
 
 const titleId = 'title';
