@@ -21,7 +21,7 @@ export interface Place {
 /** A GitHub user by the numeric id, or a small picture as a data URL. No other address, which could track who sees it. */
 export type Icon = {github: number} | {image: string};
 export interface Member {id: string; name: string; color: number}
-export interface Presence extends Member {online: boolean}
+export interface Presence extends Member {online: boolean; recording?: true}
 export interface Message {
     seq: number;
     /** Chosen by the sender, so that sending again after a lost connection does not repeat the message. */
@@ -44,6 +44,8 @@ export type ToRelay =
     | {type: 'admit' | 'deny'; id: string}
     /** What stands for this member from now on; `null` is the first letter of the name. */
     | {type: 'icon'; icon: Icon | null}
+    /** A live indication from this connection only. */
+    | {type: 'recording'; active: boolean}
     | {type: 'leave'};
 
 export type RefusalCode = 'room-not-found' | 'room-exists' | 'not-member' | 'room-full' | 'denied' | 'expired' | 'bad-message' |
@@ -55,7 +57,7 @@ export type FromRelay =
         /** What the maker of the room called it; sealed in an encrypted room. */
         title?: string; members: Presence[]; knocks: Knock[]; messages: Message[];
         /** By member id. A relay from before 0.1.2 has none, and does not accept them. */
-        icons?: Record<string, Icon>}
+        icons?: Record<string, Icon>; recordingSupported?: true}
     | {type: 'members'; members: Presence[]}
     | {type: 'knocks'; knocks: Knock[]}
     | {type: 'said'; message: Message}
@@ -146,6 +148,8 @@ export function readToRelay(raw: unknown): ToRelay | undefined {
         const icon = value.icon === null ? null : readIcon(value.icon);
         return icon === undefined ? undefined : {type: 'icon', icon};
     }
+    case 'recording':
+        return typeof value.active === 'boolean' ? {type: 'recording', active: value.active} : undefined;
     case 'leave':
         return {type: 'leave'};
     }

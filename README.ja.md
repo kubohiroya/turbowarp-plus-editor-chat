@@ -63,6 +63,10 @@ const panel = mountChatPanel(element, {rooms, locale, page, invited: invitedRoom
 
 `Chat` はページに1つ作ります。パネルを閉じても接続は続き、`chat.snapshot().unread` で未読の数がわかります。文言・画面・状態はこのパッケージが持ち、Plus Editor は版の固定と結線だけを担当します。
 
+### 作品用の録画状態
+
+作品用ホストは、対応する中継で `snapshot().recordingSupported` が真なら、入室時・再接続時と録画状態の変化時に `chat.setRecording(active)` を呼びます。同じ参加者の接続が複数ある場合、1つでも録画中なら `Presence.recording` が真になります。状態は中継にも見えます。接続にだけ保持し、発言や部屋の保存データには加えません。接続が切れると、その接続の表示は消えます。録画状態は自己申告で、外部の録画は検知しません。対応する中継を先に導入し、ホストの録画連携を外してから旧版に戻してください。
+
 ## 中継サーバー
 
 `@kubohiroya/turbowarp-plus-editor-chat/relay` は Cloudflare Workers で動きます。部屋ごとに Durable Object を1つ使います。[wrangler.toml](wrangler.toml) の `ALLOWED_ORIGINS` に、接続を許すエディターのオリジンを書いてから公開します。`tw-editor://.` は TurboWarp Plus Desktop のオリジンです。

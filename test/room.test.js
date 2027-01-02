@@ -241,3 +241,33 @@ test('an encrypted room takes nothing readable, and the wrong kind of invitation
     assert.equal(host.last('refused').code, 'bad-message');
     assert.doesNotMatch(JSON.stringify([...world.store.data]), /ひみつ/);
 });
+
+test('recording is live presence of the authenticated connection, never stored or added to posts', async () => {
+    const world = setup(), host = await world.create(), guest = await world.enter(host, 'Sam');
+    const {self, token, recordingSupported} = guest.last('welcome');
+    assert.equal(recordingSupported, true);
+    const knock = world.connect();
+    await knock.say({type: 'hello', name: 'waiting'});
+    await guest.say({type: 'recording', active: true, id: host.last('welcome').self});
+    assert.deepEqual(host.last('members').members.filter(m => m.recording).map(m => m.id), [self]);
+    assert.deepEqual(knock.got, [{type: 'waiting'}]);
+    await knock.say({type: 'recording', active: true});
+    assert.equal(knock.last('refused').code, 'bad-message');
+    const count = host.got.length;
+    await guest.say({type: 'recording', active: true});
+    assert.equal(host.got.length, count);
+    world.sleep();
+    const second = world.connect();
+    await second.say({type: 'hello', name: 'Sam', member: {id: self, token}});
+    assert.equal(second.last('welcome').members.some(m => m.recording), true);
+    await second.say({type: 'recording', active: true});
+    await guest.say({type: 'recording', active: false});
+    assert.equal(host.last('members').members.some(m => m.recording), true);
+    await guest.say(text('x'));
+    assert.doesNotMatch(JSON.stringify([...world.store.data]), /recording/);
+    assert.doesNotMatch(JSON.stringify(host.last('said')), /recording/);
+    await second.drop();
+    assert.equal(host.last('members').members.some(m => m.recording), false);
+    await guest.say({type: 'recording', active: 'false'});
+    assert.equal(guest.last('refused').code, 'bad-message');
+});
