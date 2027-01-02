@@ -15,6 +15,9 @@ ALLOWED_ORIGINS = "https://kubohiroya.github.io,tw-editor://."
 #   plain-required     never encrypted, for example where a teacher has to be able to look after the conversations
 ENCRYPTION = "recommended"
 
+# Whether new rooms may be kept in an Issue on GitHub: allowed or forbidden. Such a room is not encrypted.
+ISSUE_LOG = "allowed"
+
 # Connections per minute from one place on the network. A whole class often shares one address, and everyone connects to
 # each of their rooms again after a reload. Cloudflare counts approximately, and separately in each of its locations.
 # The number in namespace_id is this account's own; change it if another Worker already uses it.

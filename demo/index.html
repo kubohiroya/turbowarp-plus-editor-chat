@@ -22,8 +22,20 @@ const places = createPlaces({project: {targets}, editingTargetId: () => editing.
     openTarget: id => {editing = targets.find(target => target.id === id); selected = undefined; draw();},
     workspace: () => ({centerOnBlock() {}, getBlockById: id => scripts[editing.getName()][id] ?
         {id, toString: () => scripts[editing.getName()][id], select: () => {selected = id; draw();}} : null})});
+const login = new URLSearchParams(location.search).get('github');
+const ask = async body => {
+    const response = await fetch('/github', {method: 'POST', body: JSON.stringify({login, ...body})});
+    if (!response.ok) throw new Error(`GitHub answered ${response.status}`);
+    return response.json();
+};
+const open = async name => {
+    const repository = await ask({name});
+    return repository && Object.assign(repository, Object.fromEntries(['listIssues', 'readIssue', 'listComments', 'createIssue', 'addComment', 'editComment']
+        .map(method => [method, (...args) => ask({name: repository.name, method, args})])));
+};
+const issues = login ? {current: () => open(), open} : undefined;
 window.profile = new Profile(localStorage);
-window.rooms = new Rooms({profile, relay: `ws://${location.hostname}:__RELAY_PORT__`, storage: localStorage, retryDelays: [200]});
+window.rooms = new Rooms({profile, relay: `ws://${location.hostname}:__RELAY_PORT__`, storage: localStorage, retryDelays: [200], issues, scribe: {interval: Number(new URLSearchParams(location.search).get('every')) || 5000}});
 // The room on show, or the last one.
 Object.defineProperty(window, 'chat', {get: () => window.rooms.selected ?? window.rooms.list().at(-1)});
 window.panel = mountChatPanel(document.querySelector('main'), {rooms, locale: new URLSearchParams(location.search).get('lang') || 'ja',

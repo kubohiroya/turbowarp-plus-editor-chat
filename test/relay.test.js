@@ -163,7 +163,7 @@ test('a sealed message cannot be changed, moved to another author or repeated un
 test('the policy is told to the editor, and a misspelled one permits nothing', async t => {
     const at = (relay, from = origin) => relay.dispatchFetch('http://relay/v1/policy', {headers: {Origin: from}});
     const answer = await at(relay);
-    assert.deepEqual(await answer.json(), {encryption: 'recommended'});
+    assert.deepEqual(await answer.json(), {encryption: 'recommended', issueLog: true});
     assert.equal(answer.headers.get('access-control-allow-origin'), origin);
     assert.equal((await at(relay, 'https://other.example')).status, 403);
     const wrong = await startRelay(origin, 0, 'require');

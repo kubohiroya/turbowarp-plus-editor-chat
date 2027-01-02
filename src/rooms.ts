@@ -4,12 +4,16 @@
  * selected: the one on show. It belongs to the page like the connections, so the panel can close meanwhile.
  */
 import {Chat, type ChatOptions, type Membership} from './chat.js';
-import {readInvitation, type Invitation} from './invitation.js';
-import {limits, policies, type EncryptionPolicy} from './protocol.js';
+import {findIssueRoom, type IssueChoice} from './issue-room.js';
+import type {IssueRepository} from './issue-host.js';
+import {invitationLink, readInvitation, type Invitation} from './invitation.js';
+import {cleanName, limits, policies, type EncryptionPolicy, type RoomInfo, type Told} from './protocol.js';
 
 export interface RoomsOptions extends Omit<ChatOptions, 'membership' | 'onMembership'> {
     /** Where the memberships are kept, so that a reload can go back to the rooms. */
     storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+    /** Asks the relay a question; `fetch` unless given. */
+    request?(url: string): Promise<Response>;
 }
 const storageKey = 'tw-plus-chat-rooms-v1';
 
@@ -20,7 +24,7 @@ export class Rooms {
     private memory: Membership[] = [];
     private chosen: Chat | undefined;
     private lastName: string | undefined;
-    private known: Promise<EncryptionPolicy | undefined> | undefined;
+    private known: Promise<{encryption: EncryptionPolicy; issueLog: boolean} | undefined> | undefined;
 
     constructor(private readonly options: RoomsOptions) {}
 
@@ -50,8 +54,27 @@ export class Rooms {
         this.lastName = name;
         return this.enter(chat => chat.create(name, how));
     }
+    /** What this editor can do on GitHub; `undefined` when it can do nothing there. */
+    get issues() {return this.options.issues;}
+    /** Whether one more room may be written to an Issue by this editor. GitHub limits how often one account writes. */
+    get mayWrite() {return this.list().filter(chat => chat.snapshot().writes).length < limits.logs;}
+    /** Opens the room of an Issue, or asks to come in when others have it open. */
+    async openIssue(name: string, repository: IssueRepository, choice: IssueChoice, {page, ja}: {page: string; ja: boolean}) {
+        const found = await findIssueRoom(repository, choice, {ja, link: room => invitationLink(page, room), info: async room => {
+            const info = await this.info(room);
+            if (!info) throw new Error('The chat server cannot be reached');
+            return info;
+        }});
+        if (found.open) return this.join(found.room, name, repository.private ? 'private' : 'public');
+        const title = [...cleanName(choice.title)].slice(0, limits.title).join('').trim();
+        // This browser was a member of the room that is gone.
+        this.keep(undefined, found.room);
+        const writes = this.mayWrite;
+        this.lastName = name;
+        return this.enter(chat => chat.createFor(found, name, {title, writes}));
+    }
     /** Asks to come in. A room this person already is in, or a member of, is shown without asking again. */
-    join(invitation: Invitation, name: string) {
+    join(invitation: Invitation, name: string, told?: Told) {
         const {room} = readInvitation(invitation);
         const here = this.list().find(chat => chat.snapshot().room === room && chat.snapshot().phase !== 'out');
         if (here) {
@@ -60,7 +83,7 @@ export class Rooms {
         }
         const membership = this.load().find(item => item.room === room);
         return membership ? this.enter(chat => chat.resume(), membership) : this.enter(chat => {
-            chat.join(invitation, name);
+            chat.join(invitation, name, told);
             this.lastName = name;
         });
     }
@@ -82,16 +105,28 @@ export class Rooms {
     }
 
     /** What the relay lets the maker of a room choose; `undefined` when it cannot be asked. */
-    policy(): Promise<EncryptionPolicy | undefined> {
-        return this.known ??= fetch(`${this.options.relay.replace(/^ws/, 'http').replace(/\/$/, '')}/v1/policy`)
-            .then(response => response.json()).then(({encryption}) => {
-                const policy = policies.find(item => item === encryption);
-                if (!policy) throw new Error('Unknown policy');
-                return policy;
-            }).catch(() => {
-                this.known = undefined;
-                return undefined;
-            });
+    async policy(): Promise<EncryptionPolicy | undefined> {return (await this.settings())?.encryption;}
+    /** Whether the relay lets a new room be kept in an Issue. */
+    async issueLog() {return Boolean((await this.settings())?.issueLog);}
+    /** What can be known of a room before asking to come in; `undefined` when the relay cannot be asked. */
+    info(room: string): Promise<RoomInfo | undefined> {
+        return this.ask(`/v1/rooms/${room}/info`).then((value: RoomInfo) => typeof value.open === 'boolean' ? value : undefined).catch(() => undefined);
+    }
+    private settings() {
+        return this.known ??= this.ask('/v1/policy').then(({encryption, issueLog}) => {
+            const policy = policies.find(item => item === encryption);
+            if (!policy) throw new Error('Unknown policy');
+            return {encryption: policy, issueLog: issueLog === true};
+        }).catch(() => {
+            this.known = undefined;
+            return undefined;
+        });
+    }
+    private async ask(path: string) {
+        const address = this.options.relay.replace(/^ws/, 'http').replace(/\/$/, '') + path;
+        const response = await (this.options.request ?? fetch)(address);
+        if (!response.ok) throw new Error(`The relay answered ${response.status}`);
+        return response.json();
     }
 
     /** Closes the connections and keeps the memberships. */

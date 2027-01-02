@@ -7,4 +7,7 @@ export {mountChatPanel, type ChatPanelOptions} from './panel.js';
 export {drawIcon} from './icon.js';
 export {Profile, type ProfileSettings} from './profile.js';
 export {openProfileDialog} from './profile-dialog.js';
-export type {Icon, Knock, Member, EncryptionPolicy, Message, Place, Presence} from './protocol.js';
+export type {Association, CommentPage, IssueComment, IssueLogHost, IssueRepository, IssueSummary, IssueText} from './issue-host.js';
+export {findIssueRoom, type IssueChoice, type IssueRoom} from './issue-room.js';
+export {unsaved, type LogProblem, type ScribeOptions} from './scribe.js';
+export type {Icon, IssueLink, IssueState, Knock, Member, EncryptionPolicy, Message, Place, Presence} from './protocol.js';
